@@ -743,45 +743,50 @@ async fn fetch_gaming_snapshot(cfg: RouterConfig, filter_ip: String) -> Result<G
 }
 
 #[tauri::command]
-async fn run_speedtest(_cfg: RouterConfig, server: String) -> Result<SpeedtestResult, String> {
-    let (server_name, ping_url, dl_url, ul_url) = match server.as_str() {
+async fn run_speedtest(cfg: RouterConfig, server: String) -> Result<SpeedtestResult, String> {
+    let (server_name, ping_host, dl_url, ul_url) = match server.as_str() {
         "ru" => (
-            "РФ (Яндекс / Москва)",
-            "https://ya.ru/generate_204",
-            "https://speed.cloudflare.com/__down?bytes=10000000",
+            "РФ (Selectel / СПб)",
+            "ya.ru",
+            "https://speedtest.selectel.ru/10MB",
             "https://speed.cloudflare.com/__up",
         ),
         "de" => (
-            "Германия (Hetzner DE)",
-            "https://fsn1-speed.hetzner.com/",
-            "https://fsn1-speed.hetzner.com/10MB.bin",
+            "Европа (Cloudflare 20MB)",
+            "1.1.1.1",
+            "https://speed.cloudflare.com/__down?bytes=20000000",
             "https://speed.cloudflare.com/__up",
         ),
         _ => (
             "Европа (Cloudflare)",
-            "https://1.1.1.1/cdn-cgi/trace",
+            "1.1.1.1",
             "https://speed.cloudflare.com/__down?bytes=10000000",
             "https://speed.cloudflare.com/__up",
         ),
     };
 
+    // 1. Real ICMP Ping from router (3 packets)
+    let ping_out = ssh::exec_ssh(&cfg, &format!("ping -c 3 -W 1 {ping_host} 2>&1"), 8)
+        .await
+        .unwrap_or_default();
+    let mut ping_sum = 0.0;
+    let mut ping_ok = 0.0;
+    for line in ping_out.lines() {
+        if let Some(idx) = line.find("time=") {
+            if let Some(tok) = line[idx + 5..].split_whitespace().next() {
+                if let Ok(ms) = tok.trim_end_matches("ms").parse::<f64>() {
+                    ping_sum += ms;
+                    ping_ok += 1.0;
+                }
+            }
+        }
+    }
+    let ping_ms = if ping_ok > 0.0 { ping_sum / ping_ok } else { 0.0 };
+
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(12))
         .build()
         .map_err(|e| e.to_string())?;
-
-    // 1. Ping (HTTP HEAD/GET RTT, 3 warm requests)
-    let _ = client.head(ping_url).send().await;
-    let mut ping_sum = 0.0;
-    let mut ping_ok = 0.0;
-    for _ in 0..3 {
-        let t0 = std::time::Instant::now();
-        if client.head(ping_url).send().await.is_ok() {
-            ping_sum += t0.elapsed().as_secs_f64() * 1000.0;
-            ping_ok += 1.0;
-        }
-    }
-    let ping_ms = if ping_ok > 0.0 { ping_sum / ping_ok } else { 0.0 };
 
     // 2. Multi-threaded Download (4 parallel streams x 10 MB)
     let dl_start = std::time::Instant::now();
