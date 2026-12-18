@@ -47,6 +47,7 @@ pub struct PortLink {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RouterStats {
     pub hostname: String,
+    pub proxy_engine: String,
     pub uptime_secs: u64,
     pub load_1m: f64,
     pub cpu_temp_c: Option<f64>,
@@ -240,10 +241,18 @@ if [ -n "$WAN" ]; then
   grep "^[[:space:]]*$WAN:" /proc/net/dev 2>/dev/null
 fi
 echo "===SVC==="
-pgrep -f 'sing-box' >/dev/null && echo "forkop=1" || echo "forkop=0"
+pgrep -f 'sing-box|mihomo' >/dev/null && echo "forkop=1" || echo "forkop=0"
 tc qdisc show 2>/dev/null | grep -qiE 'cake|fq_codel' && [ "$(uci -q get sqm.@queue[0].enabled)" = "1" ] && echo "sqm=1" || echo "sqm=0"
 pgrep -f 'nfqws|zapret' >/dev/null && echo "zapret=1" || echo "zapret=0"
 ip link show awg0 >/dev/null 2>&1 && echo "awg0=1" || echo "awg0=0"
+echo "===ENGINE==="
+if [ -x /usr/bin/forkop ]; then echo "forkop"
+elif [ -x /usr/bin/podkop ]; then echo "podkop"
+elif [ -f /etc/init.d/nikki ]; then echo "nikki"
+elif [ -f /etc/init.d/mihomo ]; then echo "mihomo"
+elif [ -f /etc/init.d/homeproxy ]; then echo "homeproxy"
+else echo "generic"
+fi
 echo "===LEASES==="
 cat /tmp/dhcp.leases 2>/dev/null
 echo "===ARP==="
@@ -269,6 +278,7 @@ done
 fn parse_router_stats(raw: &str) -> RouterStats {
     let mut section = "";
     let mut hostname = "OpenWrt".to_string();
+    let mut proxy_engine = "generic".to_string();
     let mut uptime_secs = 0u64;
     let mut load_1m = 0.0f64;
     let mut cpu_temp_c = None;
@@ -349,6 +359,7 @@ fn parse_router_stats(raw: &str) -> RouterStats {
                 "awg0=1" => services.awg0 = true,
                 _ => {}
             },
+            "===ENGINE===" => proxy_engine = l.to_string(),
             "===LEASES===" => {
                 let parts: Vec<&str> = l.split_whitespace().collect();
                 if parts.len() >= 4 {
@@ -455,6 +466,7 @@ fn parse_router_stats(raw: &str) -> RouterStats {
 
     RouterStats {
         hostname,
+        proxy_engine,
         uptime_secs,
         load_1m,
         cpu_temp_c,
@@ -532,10 +544,10 @@ async fn run_diagnostic(cfg: RouterConfig, kind: String, target: String) -> Resu
             let t = if safe_target.is_empty() { "youtube.com".to_string() } else { safe_target };
             format!("curl -sS -o /dev/null -w 'HTTP %{{http_code}} | Время: %{{time_total}}s | IP: %{{remote_ip}}\\n' --max-time 6 https://{t} 2>&1 || wget -S --spider --timeout=6 https://{t} 2>&1 | head -n 8")
         }
-        "check_proxy" => "/usr/bin/forkop check_proxy 2>&1".to_string(),
-        "check_nft" => "/usr/bin/forkop check_nft 2>&1".to_string(),
-        "check_fakeip" => "/usr/bin/forkop check_fakeip 2>&1".to_string(),
-        "list_update" => "/usr/bin/forkop list_update 2>&1".to_string(),
+        "check_proxy" => "if [ -x /usr/bin/forkop ]; then /usr/bin/forkop check_proxy 2>&1; elif [ -x /usr/bin/podkop ]; then /usr/bin/podkop check_proxy 2>&1; else echo 'Команда доступна для Forkop / Podkop'; fi".to_string(),
+        "check_nft" => "if [ -x /usr/bin/forkop ]; then /usr/bin/forkop check_nft 2>&1; elif [ -x /usr/bin/podkop ]; then /usr/bin/podkop check_nft 2>&1; else nft list tables 2>&1; fi".to_string(),
+        "check_fakeip" => "if [ -x /usr/bin/forkop ]; then /usr/bin/forkop check_fakeip 2>&1; elif [ -x /usr/bin/podkop ]; then /usr/bin/podkop check_fakeip 2>&1; else echo 'Команда доступна для Forkop / Podkop'; fi".to_string(),
+        "list_update" => "if [ -x /usr/bin/forkop ]; then /usr/bin/forkop list_update 2>&1; elif [ -x /usr/bin/podkop ]; then /usr/bin/podkop list_update 2>&1; else echo 'Команда доступна для Forkop / Podkop'; fi".to_string(),
         "flush_dns" => "/etc/init.d/dnsmasq restart 2>&1 && echo 'DNS-кэш сброшен'".to_string(),
         "wan_history" => "logread 2>/dev/null | grep -iE 'link is (up|down)|wan.*(up|down)|carrier|100Mbps|1Gbps' | tail -n 40 || echo 'Событий отвала не найдено'".to_string(),
         "speedtest" => "curl -sS -o /dev/null -w 'Скорость скачивания: %{speed_download} B/s | Время: %{time_total}s\n' --max-time 12 'https://speed.cloudflare.com/__down?bytes=15000000' 2>&1 | awk '{if($3+0>0){printf \"Скорость скачивания (Cloudflare 15MB): %.1f Мбит/с (за %s)\n\", ($3*8)/1000000, $6} else print}'".to_string(),
@@ -586,8 +598,8 @@ async fn toggle_service(
     enable: bool,
 ) -> Result<String, String> {
     let cmd = match (service.as_str(), enable) {
-        ("forkop", true) => "/usr/bin/forkop start",
-        ("forkop", false) => "/usr/bin/forkop stop",
+        ("forkop", true) => "if [ -x /usr/bin/forkop ]; then /usr/bin/forkop start; elif [ -x /usr/bin/podkop ]; then /usr/bin/podkop start; elif [ -f /etc/init.d/nikki ]; then /etc/init.d/nikki start; elif [ -f /etc/init.d/mihomo ]; then /etc/init.d/mihomo start; elif [ -f /etc/init.d/homeproxy ]; then /etc/init.d/homeproxy start; else /etc/init.d/sing-box start; fi",
+        ("forkop", false) => "if [ -x /usr/bin/forkop ]; then /usr/bin/forkop stop; elif [ -x /usr/bin/podkop ]; then /usr/bin/podkop stop; elif [ -f /etc/init.d/nikki ]; then /etc/init.d/nikki stop; elif [ -f /etc/init.d/mihomo ]; then /etc/init.d/mihomo stop; elif [ -f /etc/init.d/homeproxy ]; then /etc/init.d/homeproxy stop; else /etc/init.d/sing-box stop; fi",
         ("sqm", true) => "uci set sqm.@queue[0].enabled='1' && uci commit sqm && /etc/init.d/sqm restart",
         ("sqm", false) => "uci set sqm.@queue[0].enabled='0' && uci commit sqm && /etc/init.d/sqm stop",
         ("zapret", true) => "/etc/init.d/zapret start",
@@ -736,7 +748,7 @@ async fn run_speedtest(cfg: RouterConfig, server: String) -> Result<SpeedtestRes
         "ru" => (
             "РФ (Яндекс / Москва)",
             "ya.ru",
-            "https://speed.cloudflare.com/__down?bytes=15000000",
+            "https://speed.cloudflare.com/__down?bytes=5000000",
             "https://speed.cloudflare.com/__up",
         ),
         "de" => (
@@ -748,7 +760,7 @@ async fn run_speedtest(cfg: RouterConfig, server: String) -> Result<SpeedtestRes
         _ => (
             "Европа (Cloudflare)",
             "1.1.1.1",
-            "https://speed.cloudflare.com/__down?bytes=15000000",
+            "https://speed.cloudflare.com/__down?bytes=5000000",
             "https://speed.cloudflare.com/__up",
         ),
     };
@@ -775,9 +787,9 @@ async fn run_speedtest(cfg: RouterConfig, server: String) -> Result<SpeedtestRes
     let dl_bps = dl_raw.trim().parse::<f64>().unwrap_or(0.0);
     let download_mbps = (dl_bps * 8.0) / 1_000_000.0;
 
-    // 3. Upload speed (5MB from /dev/zero)
+    // 3. Upload speed (3MB from /dev/zero, BusyBox dd compatible)
     let ul_cmd = format!(
-        "dd if=/dev/zero bs=1M count=5 2>/dev/null | curl -sS -o /dev/null -w '%{{speed_upload}}' --max-time 12 -X POST --data-binary @- '{ul_url}' 2>/dev/null"
+        "dd if=/dev/zero bs=65536 count=48 2>/dev/null | curl -sS -o /dev/null -w '%{{speed_upload}}' --max-time 12 -X POST --data-binary @- '{ul_url}' 2>/dev/null"
     );
     let ul_raw = ssh::exec_ssh(&cfg, &ul_cmd, 16).await.unwrap_or_default();
     let ul_bps = ul_raw.trim().parse::<f64>().unwrap_or(0.0);
@@ -855,7 +867,12 @@ async fn measure_jitter(cfg: RouterConfig, target: String) -> Result<JitterResul
 
 #[tauri::command]
 async fn get_forkop_sections(cfg: RouterConfig) -> Result<Vec<ForkopSectionInfo>, String> {
-    let raw = ssh::exec_ssh(&cfg, "uci show forkop 2>/dev/null", 8).await?;
+    let raw = ssh::exec_ssh(
+        &cfg,
+        "if [ -x /usr/bin/forkop ]; then uci show forkop 2>/dev/null; elif [ -x /usr/bin/podkop ]; then uci show podkop 2>/dev/null; fi",
+        8,
+    )
+    .await?;
     let mut order: Vec<String> = Vec::new();
     let mut map: HashMap<String, ForkopSectionInfo> = HashMap::new();
 
@@ -947,7 +964,7 @@ async fn add_forkop_rule(cfg: RouterConfig, section: String, value: String) -> R
     };
 
     let cmd = format!(
-        "uci add_list forkop.{sec}.{opt}='{final_val}' && uci commit forkop && /usr/bin/forkop reload 2>&1"
+        "E=$( [ -x /usr/bin/forkop ] && echo forkop || ([ -x /usr/bin/podkop ] && echo podkop) ); [ -n \"$E\" ] && uci add_list $E.{sec}.{opt}='{final_val}' && uci commit $E && /usr/bin/$E reload 2>&1 || echo 'Поддерживается для Forkop / Podkop'"
     );
     ssh::exec_ssh(&cfg, &cmd, 20).await?;
     Ok(format!("Добавлено {final_val} в {sec} ({opt}) и применён reload"))
@@ -955,17 +972,32 @@ async fn add_forkop_rule(cfg: RouterConfig, section: String, value: String) -> R
 
 #[tauri::command]
 async fn update_forkop_subscription(cfg: RouterConfig) -> Result<String, String> {
-    ssh::exec_ssh(&cfg, "/usr/bin/forkop subscription_update_async", 12).await
+    ssh::exec_ssh(
+        &cfg,
+        "if [ -x /usr/bin/forkop ]; then /usr/bin/forkop subscription_update_async; elif [ -x /usr/bin/podkop ]; then /usr/bin/podkop list_update; else echo 'Не поддерживается для этого движка'; fi",
+        12,
+    )
+    .await
 }
 
 #[tauri::command]
 async fn get_forkop_logs(cfg: RouterConfig) -> Result<String, String> {
-    ssh::exec_ssh(&cfg, "/usr/bin/forkop check_logs 2>&1 | tail -n 80", 10).await
+    ssh::exec_ssh(
+        &cfg,
+        "if [ -x /usr/bin/forkop ]; then /usr/bin/forkop check_logs 2>&1 | tail -n 80; elif [ -x /usr/bin/podkop ]; then /usr/bin/podkop check_logs 2>&1 | tail -n 80; else logread 2>/dev/null | grep -iE 'sing-box|mihomo|nikki|homeproxy' | tail -n 80; fi",
+        10,
+    )
+    .await
 }
 
 #[tauri::command]
 async fn restart_forkop(cfg: RouterConfig) -> Result<String, String> {
-    ssh::exec_ssh(&cfg, "/usr/bin/forkop restart", 20).await
+    ssh::exec_ssh(
+        &cfg,
+        "if [ -x /usr/bin/forkop ]; then /usr/bin/forkop restart; elif [ -x /usr/bin/podkop ]; then /usr/bin/podkop restart; elif [ -f /etc/init.d/nikki ]; then /etc/init.d/nikki restart; elif [ -f /etc/init.d/mihomo ]; then /etc/init.d/mihomo restart; elif [ -f /etc/init.d/homeproxy ]; then /etc/init.d/homeproxy restart; else /etc/init.d/sing-box restart 2>&1; fi",
+        20,
+    )
+    .await
 }
 
 #[tauri::command]

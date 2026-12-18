@@ -47,6 +47,7 @@ export interface PortLink {
 
 export interface RouterStats {
   hostname: string;
+  proxy_engine: string;
   uptime_secs: number;
   load_1m: number;
   cpu_temp_c: number | null;

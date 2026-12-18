@@ -995,6 +995,18 @@ export default function App() {
       )
     : 0;
   const onlineCount = stats?.devices.filter((d) => d.online).length ?? 0;
+  const engineLabel =
+    stats?.proxy_engine === "forkop"
+      ? "Forkop"
+      : stats?.proxy_engine === "podkop"
+      ? "Podkop"
+      : stats?.proxy_engine === "nikki"
+      ? "Nikki"
+      : stats?.proxy_engine === "mihomo"
+      ? "Mihomo"
+      : stats?.proxy_engine === "homeproxy"
+      ? "HomeProxy"
+      : "VPN";
 
   return (
     <div className={`flex h-screen ${bgApp}`}>
@@ -1018,7 +1030,7 @@ export default function App() {
           {[
             { id: "dashboard", label: "Обзор", icon: Activity },
             { id: "gaming", label: "Гейминг", icon: Gamepad2 },
-            { id: "vpn", label: "VPN / Forkop", icon: Globe },
+            { id: "vpn", label: `VPN / ${engineLabel}`, icon: Globe },
             {
               id: "devices",
               label: `Устройства (${onlineCount})`,
@@ -1259,7 +1271,7 @@ export default function App() {
               <div className="grid grid-cols-3 gap-3">
                 {(
                   [
-                    { key: "forkop", label: "Forkop (sing-box)" },
+                    { key: "forkop", label: `${engineLabel} (VPN)` },
                     { key: "sqm", label: "SQM QoS" },
                     { key: "zapret", label: "Zapret DPI" },
                   ] as const
@@ -1629,7 +1641,7 @@ export default function App() {
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div>
                 <h2 className={`text-xl font-semibold ${textMain}`}>
-                  Forkop / Серверы VPN
+                  {engineLabel} / Серверы VPN
                 </h2>
                 <p className={`text-xs ${textMuted}`}>
                   Параллельный пинг и мгновенное переключение через Clash API
