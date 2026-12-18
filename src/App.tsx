@@ -601,6 +601,22 @@ export default function App() {
     }
   };
 
+  const handleToggleNight = async (mac: string) => {
+    setBusyMsg("Настраиваю ночной режим (22:30–07:30)...");
+    try {
+      const msg = await invoke<string>("set_night_schedule", {
+        cfg,
+        mac,
+        enable: true,
+      });
+      showToast(msg);
+    } catch (e) {
+      showToast(`Ошибка: ${e}`);
+    } finally {
+      setBusyMsg(null);
+    }
+  };
+
   const handlePinIp = async (mac: string, ip: string, name: string) => {
     setBusyMsg(`Закрепляю IP ${ip}...`);
     try {
@@ -1251,8 +1267,19 @@ export default function App() {
               </div>
 
               <div className={`rounded-2xl border p-4 ${card}`}>
-                <div className={`flex items-center gap-2 text-xs ${textMuted}`}>
-                  <HardDrive className="h-4 w-4 text-cyan-500" /> Память RAM
+                <div className="flex items-center justify-between text-xs">
+                  <span className={`flex items-center gap-2 ${textMuted}`}>
+                    <HardDrive className="h-4 w-4 text-cyan-500" /> RAM / Flash
+                  </span>
+                  <span
+                    className={`text-[11px] font-medium ${
+                      (stats?.flash_used_pct ?? 0) > 85
+                        ? "text-rose-500"
+                        : textMuted
+                    }`}
+                  >
+                    Flash {stats?.flash_used_pct ?? 0}%
+                  </span>
                 </div>
                 <div className="mt-2 flex items-baseline gap-2">
                   <span className={`text-2xl font-semibold ${textMain}`}>
@@ -2045,6 +2072,16 @@ export default function App() {
                               <button
                                 onClick={(e) => {
                                   e.stopPropagation();
+                                  handleToggleNight(dev.mac);
+                                }}
+                                title="Ночной режим (без интернета 22:30–07:30)"
+                                className="rounded p-1 text-indigo-400 hover:bg-indigo-500/15 hover:text-indigo-500"
+                              >
+                                <Moon className="h-3 w-3" />
+                              </button>
+                              <button
+                                onClick={(e) => {
+                                  e.stopPropagation();
                                   handlePinIp(dev.mac, dev.ip, displayName);
                                 }}
                                 title="Закрепить статический IP (DHCP)"
@@ -2406,6 +2443,11 @@ export default function App() {
                   label: "История отвалов WAN/портов",
                   desc: "logread • link up/down и 100Mbps",
                   action: () => handleDiag("wan_history"),
+                },
+                {
+                  label: "Скан Wi-Fi эфира",
+                  desc: "Каналы и сигнал соседских сетей",
+                  action: () => handleDiag("wifi_scan"),
                 },
                 {
                   label: "Бэкап конфигов OpenWrt",

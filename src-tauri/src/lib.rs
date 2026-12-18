@@ -55,6 +55,7 @@ pub struct RouterStats {
     pub cpu_temp_c: Option<f64>,
     pub mem_total_kb: u64,
     pub mem_avail_kb: u64,
+    pub flash_used_pct: u8,
     pub wan_iface: String,
     pub wan_ip: String,
     pub wan_rx_bytes: u64,
@@ -234,6 +235,8 @@ echo "===TEMP==="
 cat /sys/class/thermal/thermal_zone0/temp 2>/dev/null
 echo "===MEM==="
 grep -E '^(MemTotal|MemAvailable):' /proc/meminfo 2>/dev/null
+echo "===FLASH==="
+df -k /overlay 2>/dev/null | tail -n 1
 echo "===WAN==="
 WAN=$(ip route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}')
 echo "IFACE:$WAN"
@@ -292,6 +295,7 @@ fn parse_router_stats(raw: &str) -> RouterStats {
     let mut cpu_temp_c = None;
     let mut mem_total_kb = 0u64;
     let mut mem_avail_kb = 0u64;
+    let mut flash_used_pct = 0u8;
     let mut wan_iface = String::new();
     let mut wan_ip = String::new();
     let mut wan_rx_bytes = 0u64;
@@ -346,6 +350,13 @@ fn parse_router_stats(raw: &str) -> RouterStats {
                         mem_total_kb = v;
                     } else if parts[0].starts_with("MemAvailable") {
                         mem_avail_kb = v;
+                    }
+                }
+            }
+            "===FLASH===" => {
+                for tok in l.split_whitespace() {
+                    if let Some(pct) = tok.strip_suffix('%') {
+                        flash_used_pct = pct.parse::<u8>().unwrap_or(0);
                     }
                 }
             }
@@ -510,6 +521,7 @@ fn parse_router_stats(raw: &str) -> RouterStats {
         cpu_temp_c,
         mem_total_kb,
         mem_avail_kb,
+        flash_used_pct,
         wan_iface,
         wan_ip,
         wan_rx_bytes,
@@ -584,6 +596,35 @@ async fn set_device_block(cfg: RouterConfig, mac: String, block: bool) -> Result
 }
 
 #[tauri::command]
+async fn set_night_schedule(cfg: RouterConfig, mac: String, enable: bool) -> Result<String, String> {
+    let clean_mac: String = mac
+        .chars()
+        .filter(|c| c.is_ascii_hexdigit() || *c == ':')
+        .collect::<String>()
+        .to_uppercase();
+    if clean_mac.len() < 17 {
+        return Err("Некорректный MAC-адрес".into());
+    }
+    let id_hex: String = clean_mac.chars().filter(|c| c.is_ascii_hexdigit()).collect();
+    let rule_name = format!("rp_night_{id_hex}");
+    let cmd = if enable {
+        format!(
+            "uci set firewall.{rule_name}=rule && uci set firewall.{rule_name}.name='RouterPulse Night {clean_mac}' && uci set firewall.{rule_name}.src='lan' && uci set firewall.{rule_name}.dest='wan' && uci set firewall.{rule_name}.src_mac='{clean_mac}' && uci set firewall.{rule_name}.proto='all' && uci set firewall.{rule_name}.start_time='22:30:00' && uci set firewall.{rule_name}.stop_time='07:30:00' && uci set firewall.{rule_name}.target='REJECT' && uci commit firewall && /etc/init.d/firewall reload 2>&1"
+        )
+    } else {
+        format!(
+            "uci -q delete firewall.{rule_name}; uci commit firewall && /etc/init.d/firewall reload 2>&1"
+        )
+    };
+    ssh::exec_ssh(&cfg, &cmd, 15).await?;
+    Ok(if enable {
+        format!("Ночной режим (22:30–07:30) включён для {clean_mac}")
+    } else {
+        format!("Ночной режим отключён для {clean_mac}")
+    })
+}
+
+#[tauri::command]
 async fn pin_static_ip(cfg: RouterConfig, mac: String, ip: String, name: String) -> Result<String, String> {
     let clean_mac: String = mac
         .chars()
@@ -645,6 +686,7 @@ async fn run_diagnostic(cfg: RouterConfig, kind: String, target: String) -> Resu
         "list_update" => "if [ -x /usr/bin/forkop ]; then /usr/bin/forkop list_update 2>&1; elif [ -x /usr/bin/podkop ]; then /usr/bin/podkop list_update 2>&1; else echo 'Команда доступна для Forkop / Podkop'; fi".to_string(),
         "flush_dns" => "/etc/init.d/dnsmasq restart 2>&1 && echo 'DNS-кэш сброшен'".to_string(),
         "wan_history" => "logread 2>/dev/null | grep -iE 'link is (up|down)|wan.*(up|down)|carrier|100Mbps|1Gbps' | tail -n 40 || echo 'Событий отвала не найдено'".to_string(),
+        "wifi_scan" => "for i in $(iw dev 2>/dev/null | awk '/Interface/{print $2}' | head -n 2); do echo \"=== $i ===\"; iwinfo \"$i\" scan 2>/dev/null | grep -E 'ESSID:|Channel:|Signal:' | head -n 36; done".to_string(),
         "speedtest" => "curl -sS -o /dev/null -w 'Скорость скачивания: %{speed_download} B/s | Время: %{time_total}s\n' --max-time 12 'https://speed.cloudflare.com/__down?bytes=15000000' 2>&1 | awk '{if($3+0>0){printf \"Скорость скачивания (Cloudflare 15MB): %.1f Мбит/с (за %s)\n\", ($3*8)/1000000, $6} else print}'".to_string(),
         _ => return Err("Неизвестная команда диагностики".into()),
     };
@@ -841,9 +883,9 @@ async fn fetch_gaming_snapshot(cfg: RouterConfig, filter_ip: String) -> Result<G
 async fn run_speedtest(cfg: RouterConfig, server: String) -> Result<SpeedtestResult, String> {
     let (server_name, ping_host, dl_url, ul_url) = match server.as_str() {
         "ru" => (
-            "РФ (Selectel / СПб)",
+            "РФ (Яндекс / Москва)",
             "ya.ru",
-            "https://speedtest.selectel.ru/10MB",
+            "https://speed.cloudflare.com/__down?bytes=10000000",
             "https://speed.cloudflare.com/__up",
         ),
         "de" => (
@@ -1197,6 +1239,7 @@ pub fn run() {
             close_connection,
             close_all_connections,
             set_device_block,
+            set_night_schedule,
             pin_static_ip,
             wake_on_lan,
             run_diagnostic,

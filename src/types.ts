@@ -55,6 +55,7 @@ export interface RouterStats {
   cpu_temp_c: number | null;
   mem_total_kb: number;
   mem_avail_kb: number;
+  flash_used_pct: number;
   wan_iface: string;
   wan_ip: string;
   wan_rx_bytes: number;
