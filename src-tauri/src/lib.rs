@@ -743,57 +743,80 @@ async fn fetch_gaming_snapshot(cfg: RouterConfig, filter_ip: String) -> Result<G
 }
 
 #[tauri::command]
-async fn run_speedtest(cfg: RouterConfig, server: String) -> Result<SpeedtestResult, String> {
-    let (server_name, ping_host, dl_url, ul_url) = match server.as_str() {
+async fn run_speedtest(_cfg: RouterConfig, server: String) -> Result<SpeedtestResult, String> {
+    let (server_name, ping_url, dl_url, ul_url) = match server.as_str() {
         "ru" => (
             "РФ (Яндекс / Москва)",
-            "ya.ru",
-            "https://speed.cloudflare.com/__down?bytes=5000000",
+            "https://ya.ru/generate_204",
+            "https://speed.cloudflare.com/__down?bytes=10000000",
             "https://speed.cloudflare.com/__up",
         ),
         "de" => (
             "Германия (Hetzner DE)",
-            "fsn1-speed.hetzner.com",
+            "https://fsn1-speed.hetzner.com/",
             "https://fsn1-speed.hetzner.com/10MB.bin",
             "https://speed.cloudflare.com/__up",
         ),
         _ => (
             "Европа (Cloudflare)",
-            "1.1.1.1",
-            "https://speed.cloudflare.com/__down?bytes=5000000",
+            "https://1.1.1.1/cdn-cgi/trace",
+            "https://speed.cloudflare.com/__down?bytes=10000000",
             "https://speed.cloudflare.com/__up",
         ),
     };
 
-    // 1. Ping (3 packets)
-    let ping_out = ssh::exec_ssh(&cfg, &format!("ping -c 3 -W 1 {ping_host} 2>&1"), 8).await.unwrap_or_default();
-    let mut p_sum = 0.0;
-    let mut p_cnt = 0.0;
-    for line in ping_out.lines() {
-        if let Some(idx) = line.find("time=") {
-            if let Some(tok) = line[idx + 5..].split_whitespace().next() {
-                if let Ok(ms) = tok.trim_end_matches("ms").parse::<f64>() {
-                    p_sum += ms;
-                    p_cnt += 1.0;
-                }
-            }
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(12))
+        .build()
+        .map_err(|e| e.to_string())?;
+
+    // 1. Ping (HTTP HEAD/GET RTT, 3 warm requests)
+    let _ = client.head(ping_url).send().await;
+    let mut ping_sum = 0.0;
+    let mut ping_ok = 0.0;
+    for _ in 0..3 {
+        let t0 = std::time::Instant::now();
+        if client.head(ping_url).send().await.is_ok() {
+            ping_sum += t0.elapsed().as_secs_f64() * 1000.0;
+            ping_ok += 1.0;
         }
     }
-    let ping_ms = if p_cnt > 0.0 { p_sum / p_cnt } else { 0.0 };
+    let ping_ms = if ping_ok > 0.0 { ping_sum / ping_ok } else { 0.0 };
 
-    // 2. Download speed (bytes/sec from curl -w)
-    let dl_cmd = format!("curl -sS -o /dev/null -w '%{{speed_download}}' --max-time 12 '{dl_url}' 2>/dev/null");
-    let dl_raw = ssh::exec_ssh(&cfg, &dl_cmd, 16).await.unwrap_or_default();
-    let dl_bps = dl_raw.trim().parse::<f64>().unwrap_or(0.0);
-    let download_mbps = (dl_bps * 8.0) / 1_000_000.0;
+    // 2. Multi-threaded Download (4 parallel streams x 10 MB)
+    let dl_start = std::time::Instant::now();
+    let dl_futs = (0..4).map(|_| {
+        let cl = client.clone();
+        let u = dl_url.to_string();
+        async move {
+            match cl.get(&u).send().await {
+                Ok(r) => r.bytes().await.map(|b| b.len() as u64).unwrap_or(0),
+                Err(_) => 0,
+            }
+        }
+    });
+    let dl_bytes: u64 = futures::future::join_all(dl_futs).await.into_iter().sum();
+    let dl_secs = dl_start.elapsed().as_secs_f64().max(0.05);
+    let download_mbps = (dl_bytes as f64 * 8.0) / (dl_secs * 1_000_000.0);
 
-    // 3. Upload speed (3MB from /dev/zero, BusyBox dd compatible)
-    let ul_cmd = format!(
-        "dd if=/dev/zero bs=65536 count=48 2>/dev/null | curl -sS -o /dev/null -w '%{{speed_upload}}' --max-time 12 -X POST --data-binary @- '{ul_url}' 2>/dev/null"
-    );
-    let ul_raw = ssh::exec_ssh(&cfg, &ul_cmd, 16).await.unwrap_or_default();
-    let ul_bps = ul_raw.trim().parse::<f64>().unwrap_or(0.0);
-    let upload_mbps = (ul_bps * 8.0) / 1_000_000.0;
+    // 3. Multi-threaded Upload (4 parallel streams x 4 MB)
+    let payload = vec![0u8; 4 * 1024 * 1024];
+    let ul_start = std::time::Instant::now();
+    let ul_futs = (0..4).map(|_| {
+        let cl = client.clone();
+        let u = ul_url.to_string();
+        let body = payload.clone();
+        async move {
+            let len = body.len() as u64;
+            match cl.post(&u).body(body).send().await {
+                Ok(r) if r.status().is_success() => len,
+                _ => 0,
+            }
+        }
+    });
+    let ul_bytes: u64 = futures::future::join_all(ul_futs).await.into_iter().sum();
+    let ul_secs = ul_start.elapsed().as_secs_f64().max(0.05);
+    let upload_mbps = (ul_bytes as f64 * 8.0) / (ul_secs * 1_000_000.0);
 
     let timestamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
