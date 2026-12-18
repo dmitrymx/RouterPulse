@@ -21,6 +21,8 @@ export interface LanDevice {
   mac: string;
   hostname: string;
   online: boolean;
+  wifi_signal: number | null;
+  blocked: boolean;
 }
 
 export interface AwgPeer {

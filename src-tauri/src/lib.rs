@@ -17,6 +17,8 @@ pub struct LanDevice {
     pub mac: String,
     pub hostname: String,
     pub online: bool,
+    pub wifi_signal: Option<i32>,
+    pub blocked: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -269,6 +271,12 @@ for p in wan lan1 lan2 lan3 lan4 eth0 eth1; do
     echo "$p|$c|$s"
   fi
 done
+echo "===WIFI==="
+for i in $(iw dev 2>/dev/null | awk '/Interface/{print $2}'); do
+  iw dev "$i" station dump 2>/dev/null | awk '/^Station/{m=$2} /signal:/{print m"|"$2}'
+done
+echo "===BLOCKED==="
+uci show firewall 2>/dev/null | grep 'firewall.rp_block_.*\.src_mac='
 "#;
 
     let raw = ssh::exec_ssh(&cfg, cmd, 8).await?;
@@ -299,6 +307,8 @@ fn parse_router_stats(raw: &str) -> RouterStats {
     let mut devices_map: HashMap<String, LanDevice> = HashMap::new();
     let mut awg_peers = Vec::new();
     let mut ports = Vec::new();
+    let mut wifi_signals: HashMap<String, i32> = HashMap::new();
+    let mut blocked_macs: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut awg_sec_desc: HashMap<String, String> = HashMap::new();
     let mut awg_sec_ip: HashMap<String, String> = HashMap::new();
 
@@ -378,6 +388,8 @@ fn parse_router_stats(raw: &str) -> RouterStats {
                             mac,
                             hostname: name,
                             online: false,
+                            wifi_signal: None,
+                            blocked: false,
                         },
                     );
                 }
@@ -402,6 +414,8 @@ fn parse_router_stats(raw: &str) -> RouterStats {
                             mac: mac.clone(),
                             hostname: name,
                             online,
+                            wifi_signal: None,
+                            blocked: false,
                         }
                     });
                     if !mac.is_empty() {
@@ -447,7 +461,31 @@ fn parse_router_stats(raw: &str) -> RouterStats {
                     ports.push(PortLink { name, up, speed_mbps });
                 }
             }
+            "===WIFI===" => {
+                if let Some((mac, sig)) = l.split_once('|') {
+                    if let Ok(dbm) = sig.trim().parse::<i32>() {
+                        wifi_signals.insert(mac.trim().to_uppercase(), dbm);
+                    }
+                }
+            }
+            "===BLOCKED===" => {
+                if let Some((_, rhs)) = l.split_once('=') {
+                    let mac = rhs.trim_matches('\'').trim_matches('"').to_uppercase();
+                    if !mac.is_empty() {
+                        blocked_macs.insert(mac);
+                    }
+                }
+            }
             _ => {}
+        }
+    }
+
+    for dev in devices_map.values_mut() {
+        if let Some(&sig) = wifi_signals.get(&dev.mac) {
+            dev.wifi_signal = Some(sig);
+        }
+        if blocked_macs.contains(&dev.mac) {
+            dev.blocked = true;
         }
     }
 
@@ -514,6 +552,63 @@ async fn close_connection(cfg: RouterConfig, id: String) -> Result<(), String> {
 #[tauri::command]
 async fn close_all_connections(cfg: RouterConfig) -> Result<(), String> {
     clash::close_all_connections(&cfg).await
+}
+
+#[tauri::command]
+async fn set_device_block(cfg: RouterConfig, mac: String, block: bool) -> Result<String, String> {
+    let clean_mac: String = mac
+        .chars()
+        .filter(|c| c.is_ascii_hexdigit() || *c == ':')
+        .collect::<String>()
+        .to_uppercase();
+    if clean_mac.len() < 17 {
+        return Err("Некорректный MAC-адрес".into());
+    }
+    let id_hex: String = clean_mac.chars().filter(|c| c.is_ascii_hexdigit()).collect();
+    let rule_name = format!("rp_block_{id_hex}");
+    let cmd = if block {
+        format!(
+            "uci set firewall.{rule_name}=rule && uci set firewall.{rule_name}.name='RouterPulse Block {clean_mac}' && uci set firewall.{rule_name}.src='lan' && uci set firewall.{rule_name}.dest='wan' && uci set firewall.{rule_name}.src_mac='{clean_mac}' && uci set firewall.{rule_name}.proto='all' && uci set firewall.{rule_name}.target='REJECT' && uci commit firewall && /etc/init.d/firewall reload 2>&1"
+        )
+    } else {
+        format!(
+            "uci -q delete firewall.{rule_name}; uci commit firewall && /etc/init.d/firewall reload 2>&1"
+        )
+    };
+    ssh::exec_ssh(&cfg, &cmd, 15).await?;
+    Ok(if block {
+        format!("Интернет для {clean_mac} поставлен на паузу")
+    } else {
+        format!("Интернет для {clean_mac} разблокирован")
+    })
+}
+
+#[tauri::command]
+async fn pin_static_ip(cfg: RouterConfig, mac: String, ip: String, name: String) -> Result<String, String> {
+    let clean_mac: String = mac
+        .chars()
+        .filter(|c| c.is_ascii_hexdigit() || *c == ':')
+        .collect::<String>()
+        .to_uppercase();
+    let clean_ip: String = ip
+        .chars()
+        .filter(|c| c.is_ascii_digit() || *c == '.')
+        .collect();
+    let clean_name: String = name
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .collect();
+    if clean_mac.len() < 17 || !clean_ip.contains('.') {
+        return Err("Некорректный MAC или IP".into());
+    }
+    let id_hex: String = clean_mac.chars().filter(|c| c.is_ascii_hexdigit()).collect();
+    let sec = format!("rp_host_{id_hex}");
+    let host_label = if clean_name.is_empty() { "device".to_string() } else { clean_name };
+    let cmd = format!(
+        "uci set dhcp.{sec}=host && uci set dhcp.{sec}.name='{host_label}' && uci set dhcp.{sec}.mac='{clean_mac}' && uci set dhcp.{sec}.ip='{clean_ip}' && uci commit dhcp && /etc/init.d/dnsmasq reload 2>&1"
+    );
+    ssh::exec_ssh(&cfg, &cmd, 12).await?;
+    Ok(format!("IP {clean_ip} закреплён за {clean_mac}"))
 }
 
 #[tauri::command]
@@ -1101,6 +1196,8 @@ pub fn run() {
             get_connections,
             close_connection,
             close_all_connections,
+            set_device_block,
+            pin_static_ip,
             wake_on_lan,
             run_diagnostic,
             backup_router_config,

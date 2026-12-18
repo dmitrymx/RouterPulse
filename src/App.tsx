@@ -5,6 +5,7 @@ import {
   AlertTriangle,
   ArrowDown,
   ArrowUp,
+  Ban,
   Check,
   CheckCircle2,
   Cpu,
@@ -19,6 +20,8 @@ import {
   Laptop,
   Moon,
   Pencil,
+  Pin,
+  Play,
   Power,
   RefreshCw,
   Router,
@@ -582,6 +585,31 @@ export default function App() {
       showToast(`Magic Packet отправлен на ${label}`);
     } catch (e) {
       showToast(`Ошибка WoL: ${e}`);
+    }
+  };
+
+  const handleToggleBlock = async (mac: string, block: boolean) => {
+    setBusyMsg(block ? "Ставлю интернет на паузу..." : "Снимаю паузу...");
+    try {
+      const msg = await invoke<string>("set_device_block", { cfg, mac, block });
+      await refreshAll();
+      showToast(msg);
+    } catch (e) {
+      showToast(`Ошибка: ${e}`);
+    } finally {
+      setBusyMsg(null);
+    }
+  };
+
+  const handlePinIp = async (mac: string, ip: string, name: string) => {
+    setBusyMsg(`Закрепляю IP ${ip}...`);
+    try {
+      const msg = await invoke<string>("pin_static_ip", { cfg, mac, ip, name });
+      showToast(msg);
+    } catch (e) {
+      showToast(`Ошибка: ${e}`);
+    } finally {
+      setBusyMsg(null);
     }
   };
 
@@ -1967,21 +1995,74 @@ export default function App() {
                             </span>
                           )}
                         </div>
-                        <div className="flex shrink-0 items-center gap-1.5">
+                        <div className="flex shrink-0 items-center gap-1">
+                          {dev.blocked && (
+                            <span className="rounded bg-rose-500/15 px-1.5 py-0.5 text-[10px] font-medium text-rose-500">
+                              Пауза
+                            </span>
+                          )}
+                          {dev.wifi_signal != null && (
+                            <span
+                              title="Уровень Wi-Fi сигнала"
+                              className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${
+                                dev.wifi_signal >= -60
+                                  ? "bg-emerald-500/15 text-emerald-500"
+                                  : dev.wifi_signal >= -75
+                                  ? "bg-amber-500/15 text-amber-500"
+                                  : "bg-rose-500/15 text-rose-500"
+                              }`}
+                            >
+                              {dev.wifi_signal} dBm
+                            </span>
+                          )}
                           <span className={`text-[11px] ${textMuted}`}>
-                            {devConns.length} конн.
+                            {devConns.length}
                           </span>
                           {dev.mac && (
-                            <button
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                handleWake(dev.mac, displayName);
-                              }}
-                              title="Wake-on-LAN (разбудить)"
-                              className="rounded p-1 text-amber-500/80 hover:bg-amber-500/15 hover:text-amber-500"
-                            >
-                              <Zap className="h-3 w-3" />
-                            </button>
+                            <>
+                              <button
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  handleToggleBlock(dev.mac, !dev.blocked);
+                                }}
+                                title={
+                                  dev.blocked
+                                    ? "Вернуть интернет"
+                                    : "Пауза интернета (заблокировать)"
+                                }
+                                className={`rounded p-1 ${
+                                  dev.blocked
+                                    ? "text-emerald-500 hover:bg-emerald-500/15"
+                                    : "text-rose-500/80 hover:bg-rose-500/15 hover:text-rose-500"
+                                }`}
+                              >
+                                {dev.blocked ? (
+                                  <Play className="h-3 w-3" />
+                                ) : (
+                                  <Ban className="h-3 w-3" />
+                                )}
+                              </button>
+                              <button
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  handlePinIp(dev.mac, dev.ip, displayName);
+                                }}
+                                title="Закрепить статический IP (DHCP)"
+                                className="rounded p-1 text-blue-500/80 hover:bg-blue-500/15 hover:text-blue-500"
+                              >
+                                <Pin className="h-3 w-3" />
+                              </button>
+                              <button
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  handleWake(dev.mac, displayName);
+                                }}
+                                title="Wake-on-LAN (разбудить)"
+                                className="rounded p-1 text-amber-500/80 hover:bg-amber-500/15 hover:text-amber-500"
+                              >
+                                <Zap className="h-3 w-3" />
+                              </button>
+                            </>
                           )}
                           {!isEditing && (
                             <button
