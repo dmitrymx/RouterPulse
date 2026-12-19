@@ -1,6 +1,6 @@
 [package]
 name = "router-pulse"
-version = "1.0.0"
+version = "1.4.0"
 description = "Lightweight OpenWrt & Forkop (sing-box) control center"
 edition = "2021"
 

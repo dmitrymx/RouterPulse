@@ -94,6 +94,16 @@ pub struct GamingSnapshot {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AppUpdateInfo {
+    pub current_version: String,
+    pub latest_version: String,
+    pub has_update: bool,
+    pub release_url: String,
+    pub download_url: Option<String>,
+    pub notes: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SpeedtestResult {
     pub server_name: String,
     pub ping_ms: f64,
@@ -880,6 +890,108 @@ async fn fetch_gaming_snapshot(cfg: RouterConfig, filter_ip: String) -> Result<G
 }
 
 #[tauri::command]
+async fn check_app_update() -> Result<AppUpdateInfo, String> {
+    let current = env!("CARGO_PKG_VERSION").to_string();
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(8))
+        .user_agent("RouterPulse-Updater")
+        .build()
+        .map_err(|e| e.to_string())?;
+
+    let resp = client
+        .get("https://api.github.com/repos/dmitrymx/RouterPulse/releases/latest")
+        .send()
+        .await
+        .map_err(|e| format!("GitHub недоступен: {e}"))?;
+
+    if !resp.status().is_success() {
+        return Err(format!("GitHub вернул статус {}", resp.status()));
+    }
+    let val: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
+    let tag = val
+        .get("tag_name")
+        .and_then(|v| v.as_str())
+        .unwrap_or(&current)
+        .trim_start_matches('v')
+        .to_string();
+    let release_url = val
+        .get("html_url")
+        .and_then(|v| v.as_str())
+        .unwrap_or("https://github.com/dmitrymx/RouterPulse/releases")
+        .to_string();
+    let notes = val
+        .get("body")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let download_url = val
+        .get("assets")
+        .and_then(|a| a.as_array())
+        .and_then(|arr| {
+            arr.iter().find_map(|item| {
+                let name = item.get("name")?.as_str()?;
+                if name.ends_with(".exe") {
+                    item.get("browser_download_url")?.as_str().map(|s| s.to_string())
+                } else {
+                    None
+                }
+            })
+        });
+
+    let has_update = tag != current && !tag.is_empty();
+    Ok(AppUpdateInfo {
+        current_version: current,
+        latest_version: tag,
+        has_update,
+        release_url,
+        download_url,
+        notes,
+    })
+}
+
+#[tauri::command]
+async fn apply_app_update(app: tauri::AppHandle, download_url: String) -> Result<(), String> {
+    if !download_url.starts_with("https://github.com/") {
+        return Err("Недопустимый URL обновления".into());
+    }
+    let cur_exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let new_exe = cur_exe.with_extension("new.exe");
+
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(60))
+        .user_agent("RouterPulse-Updater")
+        .build()
+        .map_err(|e| e.to_string())?;
+    let bytes = client
+        .get(&download_url)
+        .send()
+        .await
+        .map_err(|e| format!("Ошибка загрузки: {e}"))?
+        .bytes()
+        .await
+        .map_err(|e| format!("Ошибка чтения файла: {e}"))?;
+
+    if bytes.len() < 100_000 {
+        return Err("Скачанный файл повреждён".into());
+    }
+    std::fs::write(&new_exe, &bytes).map_err(|e| format!("Ошибка записи: {e}"))?;
+
+    let ps = format!(
+        "Start-Sleep -Seconds 1; Move-Item -Force '{}' '{}'; Start-Process '{}'",
+        new_exe.display(),
+        cur_exe.display(),
+        cur_exe.display()
+    );
+    Command::new("powershell")
+        .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &ps])
+        .spawn()
+        .map_err(|e| format!("Ошибка запуска обновлятеля: {e}"))?;
+
+    app.exit(0);
+    Ok(())
+}
+
+#[tauri::command]
 async fn run_speedtest(cfg: RouterConfig, server: String) -> Result<SpeedtestResult, String> {
     let (server_name, ping_host, dl_url, ul_url) = match server.as_str() {
         "ru" => (
@@ -1247,6 +1359,8 @@ pub fn run() {
             open_url,
             toggle_service,
             fetch_gaming_snapshot,
+            check_app_update,
+            apply_app_update,
             run_speedtest,
             measure_jitter,
             get_forkop_sections,

@@ -42,6 +42,7 @@ import {
 } from "lucide-react";
 import type {
   ActiveConnection,
+  AppUpdateInfo,
   ConnectionsSnapshot,
   ConnectionTestResult,
   ForkopSectionInfo,
@@ -219,6 +220,12 @@ export default function App() {
   const [tab, setTab] = useState<Tab>("dashboard");
   const [showPass, setShowPass] = useState(false);
   const [autostart, setAutostart] = useState(false);
+  const [autoCheckUpdate, setAutoCheckUpdate] = useState(
+    () => localStorage.getItem("rp_auto_update") !== "0"
+  );
+  const [updateInfo, setUpdateInfo] = useState<AppUpdateInfo | null>(null);
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [updatingApp, setUpdatingApp] = useState(false);
 
   const [testing, setTesting] = useState(false);
   const [testRes, setTestRes] = useState<ConnectionTestResult | null>(null);
@@ -307,6 +314,46 @@ export default function App() {
         }
       })
       .finally(() => setLoadingCfg(false));
+  }, []);
+
+  const handleCheckUpdate = async (silent = false) => {
+    setCheckingUpdate(true);
+    try {
+      const info = await invoke<AppUpdateInfo>("check_app_update");
+      setUpdateInfo(info);
+      if (!silent) {
+        showToast(
+          info.has_update
+            ? `Доступна новая версия v${info.latest_version}!`
+            : `Установлена последняя версия v${info.current_version}`
+        );
+      }
+    } catch (e) {
+      if (!silent) showToast(`Ошибка проверки: ${e}`);
+    } finally {
+      setCheckingUpdate(false);
+    }
+  };
+
+  const handleApplyUpdate = async () => {
+    if (!updateInfo?.download_url) {
+      if (updateInfo?.release_url) openExternal(updateInfo.release_url);
+      return;
+    }
+    setUpdatingApp(true);
+    showToast("Скачиваю обновление, программа перезапустится...");
+    try {
+      await invoke("apply_app_update", { downloadUrl: updateInfo.download_url });
+    } catch (e) {
+      showToast(`Ошибка обновления: ${e}`);
+      setUpdatingApp(false);
+    }
+  };
+
+  useEffect(() => {
+    if (autoCheckUpdate) {
+      handleCheckUpdate(true);
+    }
   }, []);
 
   const refreshProxies = async (c = cfg) => {
@@ -1004,6 +1051,64 @@ export default function App() {
               )}
             </button>
 
+            <div
+              className={`flex items-center justify-between rounded-xl border px-3.5 py-2.5 ${subCard}`}
+            >
+              <span className={`text-xs ${textMain}`}>
+                Проверять обновления при запуске
+              </span>
+              <button
+                type="button"
+                onClick={() => {
+                  const next = !autoCheckUpdate;
+                  setAutoCheckUpdate(next);
+                  localStorage.setItem("rp_auto_update", next ? "1" : "0");
+                }}
+                className={`relative h-5 w-9 rounded-full transition ${
+                  autoCheckUpdate ? "bg-emerald-500" : "bg-slate-400/50"
+                }`}
+              >
+                <span
+                  className={`absolute top-0.5 h-4 w-4 rounded-full bg-white shadow transition ${
+                    autoCheckUpdate ? "left-4.5" : "left-0.5"
+                  }`}
+                />
+              </button>
+            </div>
+
+            <div
+              className={`flex items-center justify-between rounded-xl border px-3.5 py-2.5 ${subCard}`}
+            >
+              <div className="text-xs">
+                <span className={textMain}>Версия: v1.4.0</span>
+                {updateInfo?.has_update && (
+                  <span className="ml-2 rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-medium text-emerald-500">
+                    Доступна v{updateInfo.latest_version}
+                  </span>
+                )}
+              </div>
+              <div className="flex items-center gap-1.5">
+                {updateInfo?.has_update && (
+                  <button
+                    type="button"
+                    onClick={handleApplyUpdate}
+                    disabled={updatingApp}
+                    className="rounded-lg bg-emerald-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-emerald-500 disabled:opacity-50"
+                  >
+                    {updatingApp ? "Загрузка..." : "Обновить"}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => handleCheckUpdate(false)}
+                  disabled={checkingUpdate}
+                  className="rounded-lg border border-blue-500/30 bg-blue-500/10 px-2.5 py-1 text-[11px] font-medium text-blue-500 hover:bg-blue-500/20 disabled:opacity-50"
+                >
+                  {checkingUpdate ? "..." : "Проверить"}
+                </button>
+              </div>
+            </div>
+
             {/* About Developer */}
             <div
               className={`mt-3 rounded-xl border px-3.5 py-2.5 text-[11px] ${subCard}`}
@@ -1108,6 +1213,18 @@ export default function App() {
             light ? "border-slate-200" : "border-white/[0.06]"
           }`}
         >
+          {updateInfo?.has_update && (
+            <button
+              onClick={handleApplyUpdate}
+              disabled={updatingApp}
+              className="mb-1.5 flex w-full items-center justify-center gap-1.5 rounded-xl bg-emerald-600 px-3 py-2 text-xs font-medium text-white shadow hover:bg-emerald-500 disabled:opacity-50"
+            >
+              <Download className="h-3.5 w-3.5" />
+              {updatingApp
+                ? "Обновляю..."
+                : `Обновить до v${updateInfo.latest_version}`}
+            </button>
+          )}
           <button
             onClick={toggleTheme}
             className={`flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-xs ${textMuted} hover:bg-slate-500/10`}
@@ -1515,14 +1632,18 @@ export default function App() {
                   </span>
                   <span
                     className={`rounded-full px-2.5 py-0.5 text-[11px] font-medium ${
-                      jitterRes.loss_pct === 0
+                      jitterRes.received === 0
+                        ? "bg-slate-500/15 text-slate-400"
+                        : jitterRes.loss_pct === 0
                         ? "bg-emerald-500/15 text-emerald-500"
                         : jitterRes.loss_pct <= 5
                         ? "bg-amber-500/15 text-amber-500"
                         : "bg-rose-500/15 text-rose-500"
                     }`}
                   >
-                    {jitterRes.loss_pct === 0
+                    {jitterRes.received === 0
+                      ? "ICMP закрыт сервером (норма для игр)"
+                      : jitterRes.loss_pct === 0
                       ? "Линия идеальная"
                       : jitterRes.loss_pct <= 5
                       ? "Есть небольшие потери"

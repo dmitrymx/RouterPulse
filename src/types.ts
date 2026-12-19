@@ -120,6 +120,15 @@ export interface GamingSnapshot {
   top_talkers: TopTalker[];
 }
 
+export interface AppUpdateInfo {
+  current_version: string;
+  latest_version: string;
+  has_update: boolean;
+  release_url: string;
+  download_url: string | null;
+  notes: string;
+}
+
 export interface SpeedtestResult {
   server_name: string;
   ping_ms: number;
