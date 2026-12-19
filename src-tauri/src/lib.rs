@@ -37,6 +37,7 @@ pub struct ServiceStatus {
     pub sqm: bool,
     pub zapret: bool,
     pub awg0: bool,
+    pub game_dscp: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -260,6 +261,7 @@ pgrep -f 'sing-box|mihomo' >/dev/null && echo "forkop=1" || echo "forkop=0"
 tc qdisc show 2>/dev/null | grep -qiE 'cake|fq_codel' && [ "$(uci -q get sqm.@queue[0].enabled)" = "1" ] && echo "sqm=1" || echo "sqm=0"
 pgrep -f 'nfqws|zapret' >/dev/null && echo "zapret=1" || echo "zapret=0"
 ip link show awg0 >/dev/null 2>&1 && echo "awg0=1" || echo "awg0=0"
+[ "$(uci -q get firewall.rp_game_dscp.enabled)" = "1" ] && echo "game_dscp=1" || echo "game_dscp=0"
 echo "===ENGINE==="
 if [ -x /usr/bin/forkop ]; then echo "forkop"
 elif [ -x /usr/bin/podkop ]; then echo "podkop"
@@ -315,6 +317,7 @@ fn parse_router_stats(raw: &str) -> RouterStats {
         sqm: false,
         zapret: false,
         awg0: false,
+        game_dscp: false,
     };
 
     let mut leases: HashMap<String, (String, String)> = HashMap::new();
@@ -388,6 +391,7 @@ fn parse_router_stats(raw: &str) -> RouterStats {
                 "sqm=1" => services.sqm = true,
                 "zapret=1" => services.zapret = true,
                 "awg0=1" => services.awg0 = true,
+                "game_dscp=1" => services.game_dscp = true,
                 _ => {}
             },
             "===ENGINE===" => proxy_engine = l.to_string(),
@@ -574,6 +578,22 @@ async fn close_connection(cfg: RouterConfig, id: String) -> Result<(), String> {
 #[tauri::command]
 async fn close_all_connections(cfg: RouterConfig) -> Result<(), String> {
     clash::close_all_connections(&cfg).await
+}
+
+#[tauri::command]
+async fn set_game_dscp(cfg: RouterConfig, enable: bool) -> Result<String, String> {
+    let cmd = if enable {
+        "uci set firewall.rp_game_dscp=rule && uci set firewall.rp_game_dscp.name='RouterPulse Game DSCP (UDP 3074)' && uci set firewall.rp_game_dscp.src='lan' && uci set firewall.rp_game_dscp.dest='wan' && uci set firewall.rp_game_dscp.proto='udp' && uci set firewall.rp_game_dscp.src_port='3074' && uci set firewall.rp_game_dscp.target='DSCP' && uci set firewall.rp_game_dscp.set_dscp='EF' && uci set firewall.rp_game_dscp.enabled='1' && uci commit firewall && /etc/init.d/firewall reload 2>&1"
+    } else {
+        "uci -q delete firewall.rp_game_dscp; uci commit firewall && /etc/init.d/firewall reload 2>&1"
+    };
+    ssh::exec_ssh(&cfg, cmd, 15).await?;
+    Ok(if enable {
+        "DSCP EF (CAKE Voice) для UDP 3074 включён!"
+    } else {
+        "DSCP-приоритет игр отключён"
+    }
+    .into())
 }
 
 #[tauri::command]
@@ -1354,6 +1374,7 @@ pub fn run() {
             get_connections,
             close_connection,
             close_all_connections,
+            set_game_dscp,
             set_device_block,
             set_night_schedule,
             pin_static_ip,

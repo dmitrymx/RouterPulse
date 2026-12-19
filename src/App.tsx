@@ -1623,6 +1623,79 @@ export default function App() {
               </div>
             </div>
 
+            {/* Game QoS: SQM Mode + DSCP Priority */}
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <div className={`flex items-center justify-between rounded-2xl border p-4 ${card}`}>
+                <div className="min-w-0 pr-3">
+                  <div className={`text-sm font-semibold ${textMain}`}>
+                    Режим SQM (CAKE)
+                  </div>
+                  <div className={`mt-0.5 text-[11px] ${textMuted}`}>
+                    {stats?.services.sqm
+                      ? "Игровой: стабильный пинг, без буферблоата"
+                      : "Закачка: без лимита скорости (максимум канала)"}
+                  </div>
+                </div>
+                <button
+                  onClick={() => handleToggleService("sqm", !stats?.services.sqm)}
+                  disabled={!stats || busy === "sqm"}
+                  className={`shrink-0 rounded-xl px-3.5 py-2 text-xs font-semibold transition-all disabled:opacity-50 ${
+                    stats?.services.sqm
+                      ? "bg-emerald-500/15 text-emerald-400 border border-emerald-500/30 hover:bg-emerald-500/25"
+                      : "bg-amber-500/15 text-amber-400 border border-amber-500/30 hover:bg-amber-500/25"
+                  }`}
+                >
+                  {busy === "sqm"
+                    ? "..."
+                    : stats?.services.sqm
+                    ? "Игровой (SQM)"
+                    : "Без лимита"}
+                </button>
+              </div>
+
+              <div className={`flex items-center justify-between rounded-2xl border p-4 ${card}`}>
+                <div className="min-w-0 pr-3">
+                  <div className={`text-sm font-semibold ${textMain}`}>
+                    DSCP-приоритет (UDP 3074)
+                  </div>
+                  <div className={`mt-0.5 text-[11px] ${textMuted}`}>
+                    Маркировка EF → CAKE Voice: пакеты Warzone/CoD обгоняют домашний трафик
+                  </div>
+                </div>
+                <button
+                  onClick={async () => {
+                    if (!stats) return;
+                    const next = !stats.services.game_dscp;
+                    setBusy("game_dscp");
+                    try {
+                      const msg = await invoke<string>("set_game_dscp", {
+                        cfg: config,
+                        enable: next,
+                      });
+                      showToast(msg, "ok");
+                      await refreshStats();
+                    } catch (e) {
+                      showToast(String(e), "err");
+                    } finally {
+                      setBusy(null);
+                    }
+                  }}
+                  disabled={!stats || busy === "game_dscp"}
+                  className={`shrink-0 rounded-xl px-3.5 py-2 text-xs font-semibold transition-all disabled:opacity-50 ${
+                    stats?.services.game_dscp
+                      ? "bg-blue-600 text-white shadow-md shadow-blue-600/20 hover:bg-blue-500"
+                      : `border ${card} ${textMuted} hover:border-blue-500/40`
+                  }`}
+                >
+                  {busy === "game_dscp"
+                    ? "..."
+                    : stats?.services.game_dscp
+                    ? "Включён (EF)"
+                    : "Выключен"}
+                </button>
+              </div>
+            </div>
+
             {/* Packet Loss & Jitter Result */}
             {jitterRes && (
               <div className={`rounded-2xl border p-4 ${card}`}>

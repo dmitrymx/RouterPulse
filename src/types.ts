@@ -39,6 +39,7 @@ export interface ServiceStatus {
   sqm: boolean;
   zapret: boolean;
   awg0: boolean;
+  game_dscp: boolean;
 }
 
 export interface PortLink {
