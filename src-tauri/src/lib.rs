@@ -938,7 +938,11 @@ async fn check_app_update() -> Result<AppUpdateInfo, String> {
             })
         });
 
-    let has_update = tag != current && !tag.is_empty();
+    let parse_ver = |s: &str| -> (u32, u32, u32) {
+        let mut p = s.split('.').map(|x| x.parse::<u32>().unwrap_or(0));
+        (p.next().unwrap_or(0), p.next().unwrap_or(0), p.next().unwrap_or(0))
+    };
+    let has_update = !tag.is_empty() && parse_ver(&tag) > parse_ver(&current);
     Ok(AppUpdateInfo {
         current_version: current,
         latest_version: tag,
