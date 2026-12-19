@@ -40,6 +40,8 @@ export interface ServiceStatus {
   zapret: boolean;
   awg0: boolean;
   game_dscp: boolean;
+  game_dscp_port: string;
+  game_dscp_ip: string;
 }
 
 export interface PortLink {
@@ -133,6 +135,9 @@ export interface AppUpdateInfo {
 export interface SpeedtestResult {
   server_name: string;
   ping_ms: number;
+  loaded_ping_ms?: number;
+  bufferbloat_ms?: number;
+  bufferbloat_grade?: string;
   download_mbps: number;
   upload_mbps: number;
   timestamp: number;

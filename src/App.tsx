@@ -272,6 +272,80 @@ export default function App() {
 
   const [logsModal, setLogsModal] = useState<string | null>(null);
   const [busyMsg, setBusyMsg] = useState<string | null>(null);
+  const [dscpPort, setDscpPort] = useState<string>("3074");
+  const [dscpIp, setDscpIp] = useState<string>("");
+  const [alertsEnabled, setAlertsEnabled] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem("rp_alerts") !== "0";
+    } catch {
+      return true;
+    }
+  });
+  const prevWanIpRef = useRef<string | null>(null);
+  const knownMacsRef = useRef<Set<string> | null>(null);
+  const lastTempAlertRef = useRef<number>(0);
+
+  const sendAlert = (title: string, body: string) => {
+    if (!alertsEnabled) return;
+    showToast(`${title}: ${body}`);
+    try {
+      if (typeof Notification !== "undefined") {
+        if (Notification.permission === "granted") {
+          new Notification(title, { body });
+        } else if (Notification.permission !== "denied") {
+          Notification.requestPermission().then((p) => {
+            if (p === "granted") new Notification(title, { body });
+          });
+        }
+      }
+    } catch {
+      // ignore
+    }
+  };
+
+  useEffect(() => {
+    if (!stats) return;
+    if (stats.services.game_dscp) {
+      if (stats.services.game_dscp_port) setDscpPort(stats.services.game_dscp_port);
+      if (stats.services.game_dscp_ip) setDscpIp(stats.services.game_dscp_ip);
+    }
+    const wan = stats.wan_ip?.trim() || "";
+    if (prevWanIpRef.current && !wan) {
+      sendAlert("RouterPulse — WAN отвалился", "Пропал внешний IP на интерфейсе WAN");
+    }
+    prevWanIpRef.current = wan;
+
+    if (stats.cpu_temp_c && stats.cpu_temp_c >= 75) {
+      const now = Date.now();
+      if (now - lastTempAlertRef.current > 5 * 60_000) {
+        lastTempAlertRef.current = now;
+        sendAlert(
+          "RouterPulse — Перегрев CPU",
+          `Температура роутера достигла ${stats.cpu_temp_c.toFixed(1)}°C`
+        );
+      }
+    }
+  }, [stats]);
+
+  useEffect(() => {
+    const list = stats?.devices || [];
+    if (!list.length) return;
+    const macs = new Set(list.map((d) => d.mac.toLowerCase()));
+    if (knownMacsRef.current === null) {
+      knownMacsRef.current = macs;
+      return;
+    }
+    for (const d of list) {
+      const m = d.mac.toLowerCase();
+      if (!knownMacsRef.current.has(m)) {
+        knownMacsRef.current.add(m);
+        sendAlert(
+          "RouterPulse — Новое устройство",
+          `${d.hostname || d.ip || d.mac} (${d.ip})`
+        );
+      }
+    }
+  }, [stats?.devices]);
   const [toast, setToast] = useState<string | null>(null);
   const [confirmReboot, setConfirmReboot] = useState(false);
 
@@ -1623,8 +1697,8 @@ export default function App() {
               </div>
             </div>
 
-            {/* Game QoS: SQM Mode + DSCP Priority */}
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            {/* Game QoS: SQM Mode + Custom DSCP Priority */}
+            <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
               <div className={`flex items-center justify-between rounded-2xl border p-4 ${card}`}>
                 <div className="min-w-0 pr-3">
                   <div className={`text-sm font-semibold ${textMain}`}>
@@ -1638,61 +1712,81 @@ export default function App() {
                 </div>
                 <button
                   onClick={() => handleToggleService("sqm", !stats?.services.sqm)}
-                  disabled={!stats || busy === "sqm"}
+                  disabled={!stats || !!busyMsg}
                   className={`shrink-0 rounded-xl px-3.5 py-2 text-xs font-semibold transition-all disabled:opacity-50 ${
                     stats?.services.sqm
                       ? "bg-emerald-500/15 text-emerald-400 border border-emerald-500/30 hover:bg-emerald-500/25"
                       : "bg-amber-500/15 text-amber-400 border border-amber-500/30 hover:bg-amber-500/25"
                   }`}
                 >
-                  {busy === "sqm"
-                    ? "..."
-                    : stats?.services.sqm
-                    ? "Игровой (SQM)"
-                    : "Без лимита"}
+                  {stats?.services.sqm ? "Игровой (SQM)" : "Без лимита"}
                 </button>
               </div>
 
-              <div className={`flex items-center justify-between rounded-2xl border p-4 ${card}`}>
-                <div className="min-w-0 pr-3">
-                  <div className={`text-sm font-semibold ${textMain}`}>
-                    DSCP-приоритет (UDP 3074)
+              <div className={`rounded-2xl border p-4 ${card}`}>
+                <div className="flex items-center justify-between gap-3">
+                  <div className="min-w-0">
+                    <div className={`text-sm font-semibold ${textMain}`}>
+                      DSCP-приоритет игр (EF → CAKE Voice)
+                    </div>
+                    <div className={`mt-0.5 text-[11px] ${textMuted}`}>
+                      Нативное правило OpenWrt fw4 (egress UDP) — обгоняет домашний трафик
+                    </div>
                   </div>
-                  <div className={`mt-0.5 text-[11px] ${textMuted}`}>
-                    Маркировка EF → CAKE Voice: пакеты Warzone/CoD обгоняют домашний трафик
-                  </div>
+                  <button
+                    onClick={async () => {
+                      if (!stats) return;
+                      const next = !stats.services.game_dscp;
+                      setBusyMsg(next ? "Включаю DSCP EF..." : "Отключаю DSCP...");
+                      try {
+                        const msg = await invoke<string>("set_game_dscp", {
+                          cfg,
+                          enable: next,
+                          port: dscpPort,
+                          srcIp: dscpIp,
+                        });
+                        showToast(msg);
+                        await refreshAll();
+                      } catch (e) {
+                        showToast(`Ошибка: ${e}`);
+                      } finally {
+                        setBusyMsg(null);
+                      }
+                    }}
+                    disabled={!stats || !!busyMsg}
+                    className={`shrink-0 rounded-xl px-3.5 py-2 text-xs font-semibold transition-all disabled:opacity-50 ${
+                      stats?.services.game_dscp
+                        ? "bg-blue-600 text-white shadow-md shadow-blue-600/20 hover:bg-blue-500"
+                        : `border ${card} ${textMuted} hover:border-blue-500/40`
+                    }`}
+                  >
+                    {stats?.services.game_dscp ? "Включён (EF)" : "Выключен"}
+                  </button>
                 </div>
-                <button
-                  onClick={async () => {
-                    if (!stats) return;
-                    const next = !stats.services.game_dscp;
-                    setBusy("game_dscp");
-                    try {
-                      const msg = await invoke<string>("set_game_dscp", {
-                        cfg: config,
-                        enable: next,
-                      });
-                      showToast(msg, "ok");
-                      await refreshStats();
-                    } catch (e) {
-                      showToast(String(e), "err");
-                    } finally {
-                      setBusy(null);
-                    }
-                  }}
-                  disabled={!stats || busy === "game_dscp"}
-                  className={`shrink-0 rounded-xl px-3.5 py-2 text-xs font-semibold transition-all disabled:opacity-50 ${
-                    stats?.services.game_dscp
-                      ? "bg-blue-600 text-white shadow-md shadow-blue-600/20 hover:bg-blue-500"
-                      : `border ${card} ${textMuted} hover:border-blue-500/40`
-                  }`}
-                >
-                  {busy === "game_dscp"
-                    ? "..."
-                    : stats?.services.game_dscp
-                    ? "Включён (EF)"
-                    : "Выключен"}
-                </button>
+                <div className="mt-3 grid grid-cols-2 gap-2">
+                  <input
+                    type="text"
+                    value={dscpPort}
+                    onChange={(e) => setDscpPort(e.target.value)}
+                    placeholder="UDP порт (напр. 3074)"
+                    className={`rounded-lg border px-2.5 py-1.5 text-xs outline-none ${inputCls}`}
+                  />
+                  <input
+                    type="text"
+                    list="rp-device-ips"
+                    value={dscpIp}
+                    onChange={(e) => setDscpIp(e.target.value)}
+                    placeholder="IP ПК (опц., напр. 192.168.1.105)"
+                    className={`rounded-lg border px-2.5 py-1.5 text-xs outline-none ${inputCls}`}
+                  />
+                  <datalist id="rp-device-ips">
+                    {(stats?.devices || []).map((d) => (
+                      <option key={d.mac} value={d.ip}>
+                        {d.hostname || d.ip}
+                      </option>
+                    ))}
+                  </datalist>
+                </div>
               </div>
             </div>
 
@@ -2521,12 +2615,32 @@ export default function App() {
               </div>
 
               {speedHistory[0] && (
-                <div className="mb-3 grid grid-cols-3 gap-3 text-center">
+                <div className="mb-3 grid grid-cols-2 gap-3 text-center sm:grid-cols-4">
                   <div className={`rounded-xl border p-3 ${subCard}`}>
                     <div className={`text-[11px] ${textMuted}`}>Пинг</div>
                     <div className={`mt-0.5 text-lg font-semibold ${textMain}`}>
                       {speedHistory[0].ping_ms.toFixed(1)} мс
                     </div>
+                  </div>
+                  <div className={`rounded-xl border p-3 ${subCard}`}>
+                    <div className={`text-[11px] ${textMuted}`}>Буферблоат</div>
+                    <div
+                      className={`mt-0.5 text-lg font-bold ${
+                        speedHistory[0].bufferbloat_grade === "A+" ||
+                        speedHistory[0].bufferbloat_grade === "A"
+                          ? "text-emerald-500"
+                          : speedHistory[0].bufferbloat_grade === "B"
+                          ? "text-amber-500"
+                          : "text-rose-500"
+                      }`}
+                    >
+                      {speedHistory[0].bufferbloat_grade || "—"}
+                    </div>
+                    {speedHistory[0].bufferbloat_ms !== undefined && (
+                      <div className={`text-[10px] ${textMuted}`}>
+                        +{speedHistory[0].bufferbloat_ms.toFixed(1)} мс под нагрузкой
+                      </div>
+                    )}
                   </div>
                   <div className={`rounded-xl border p-3 ${subCard}`}>
                     <div className={`text-[11px] ${textMuted}`}>Входящая (↓)</div>

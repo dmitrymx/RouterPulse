@@ -38,6 +38,8 @@ pub struct ServiceStatus {
     pub zapret: bool,
     pub awg0: bool,
     pub game_dscp: bool,
+    pub game_dscp_port: String,
+    pub game_dscp_ip: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -108,6 +110,9 @@ pub struct AppUpdateInfo {
 pub struct SpeedtestResult {
     pub server_name: String,
     pub ping_ms: f64,
+    pub loaded_ping_ms: f64,
+    pub bufferbloat_ms: f64,
+    pub bufferbloat_grade: String,
     pub download_mbps: f64,
     pub upload_mbps: f64,
     pub timestamp: u64,
@@ -262,6 +267,8 @@ tc qdisc show 2>/dev/null | grep -qiE 'cake|fq_codel' && [ "$(uci -q get sqm.@qu
 pgrep -f 'nfqws|zapret' >/dev/null && echo "zapret=1" || echo "zapret=0"
 ip link show awg0 >/dev/null 2>&1 && echo "awg0=1" || echo "awg0=0"
 [ "$(uci -q get firewall.rp_game_dscp.enabled)" = "1" ] && echo "game_dscp=1" || echo "game_dscp=0"
+echo "game_dscp_port=$(uci -q get firewall.rp_game_dscp.src_port)"
+echo "game_dscp_ip=$(uci -q get firewall.rp_game_dscp.src_ip)"
 echo "===ENGINE==="
 if [ -x /usr/bin/forkop ]; then echo "forkop"
 elif [ -x /usr/bin/podkop ]; then echo "podkop"
@@ -318,6 +325,8 @@ fn parse_router_stats(raw: &str) -> RouterStats {
         zapret: false,
         awg0: false,
         game_dscp: false,
+        game_dscp_port: String::new(),
+        game_dscp_ip: String::new(),
     };
 
     let mut leases: HashMap<String, (String, String)> = HashMap::new();
@@ -392,7 +401,13 @@ fn parse_router_stats(raw: &str) -> RouterStats {
                 "zapret=1" => services.zapret = true,
                 "awg0=1" => services.awg0 = true,
                 "game_dscp=1" => services.game_dscp = true,
-                _ => {}
+                _ => {
+                    if let Some(v) = line.strip_prefix("game_dscp_port=") {
+                        services.game_dscp_port = v.trim().to_string();
+                    } else if let Some(v) = line.strip_prefix("game_dscp_ip=") {
+                        services.game_dscp_ip = v.trim().to_string();
+                    }
+                }
             },
             "===ENGINE===" => proxy_engine = l.to_string(),
             "===LEASES===" => {
@@ -581,19 +596,65 @@ async fn close_all_connections(cfg: RouterConfig) -> Result<(), String> {
 }
 
 #[tauri::command]
-async fn set_game_dscp(cfg: RouterConfig, enable: bool) -> Result<String, String> {
-    let cmd = if enable {
-        "uci set firewall.rp_game_dscp=rule && uci set firewall.rp_game_dscp.name='RouterPulse Game DSCP (UDP 3074)' && uci set firewall.rp_game_dscp.src='lan' && uci set firewall.rp_game_dscp.dest='wan' && uci set firewall.rp_game_dscp.proto='udp' && uci set firewall.rp_game_dscp.src_port='3074' && uci set firewall.rp_game_dscp.target='DSCP' && uci set firewall.rp_game_dscp.set_dscp='EF' && uci set firewall.rp_game_dscp.enabled='1' && uci commit firewall && /etc/init.d/firewall reload 2>&1"
+async fn set_game_dscp(
+    cfg: RouterConfig,
+    enable: bool,
+    port: String,
+    src_ip: String,
+) -> Result<String, String> {
+    let port_clean = port.trim();
+    let ip_clean = src_ip.trim();
+
+    if enable {
+        if port_clean.is_empty() && ip_clean.is_empty() {
+            return Err("Укажите хотя бы UDP-порт (например 3074) или IP устройства".into());
+        }
+        if !port_clean.is_empty()
+            && !port_clean
+                .chars()
+                .all(|c| c.is_ascii_digit() || c == '-' || c == ':')
+        {
+            return Err("Некорректный порт (допустимы цифры и дефис, например 3074 или 27015-27030)".into());
+        }
+        if !ip_clean.is_empty()
+            && !ip_clean
+                .chars()
+                .all(|c| c.is_ascii_digit() || c == '.')
+        {
+            return Err("Некорректный IPv4-адрес устройства".into());
+        }
+
+        let mut parts = vec![
+            "uci -q delete firewall.rp_game_dscp".to_string(),
+            "uci set firewall.rp_game_dscp=rule".to_string(),
+            "uci set firewall.rp_game_dscp.name='RouterPulse Game DSCP'".to_string(),
+            "uci set firewall.rp_game_dscp.family='ipv4'".to_string(),
+            "uci set firewall.rp_game_dscp.src='lan'".to_string(),
+            "uci set firewall.rp_game_dscp.dest='wan'".to_string(),
+            "uci set firewall.rp_game_dscp.proto='udp'".to_string(),
+            "uci set firewall.rp_game_dscp.target='DSCP'".to_string(),
+            "uci set firewall.rp_game_dscp.set_dscp='EF'".to_string(),
+            "uci set firewall.rp_game_dscp.enabled='1'".to_string(),
+        ];
+        if !port_clean.is_empty() {
+            parts.push(format!("uci set firewall.rp_game_dscp.src_port='{port_clean}'"));
+        }
+        if !ip_clean.is_empty() {
+            parts.push(format!("uci set firewall.rp_game_dscp.src_ip='{ip_clean}'"));
+        }
+        parts.push("uci commit firewall && /etc/init.d/firewall reload 2>&1".to_string());
+        let cmd = parts.join(" && ");
+        ssh::exec_ssh(&cfg, &cmd, 15).await?;
+        Ok(format!(
+            "DSCP EF (CAKE Voice) включён{}{}",
+            if !port_clean.is_empty() { format!(" • UDP {port_clean}") } else { String::new() },
+            if !ip_clean.is_empty() { format!(" • IP {ip_clean}") } else { String::new() },
+        ))
     } else {
-        "uci -q delete firewall.rp_game_dscp; uci commit firewall && /etc/init.d/firewall reload 2>&1"
-    };
-    ssh::exec_ssh(&cfg, cmd, 15).await?;
-    Ok(if enable {
-        "DSCP EF (CAKE Voice) для UDP 3074 включён!"
-    } else {
-        "DSCP-приоритет игр отключён"
+        let cmd = "uci -q delete firewall.rp_game_dscp; uci commit firewall && /etc/init.d/firewall reload 2>&1";
+        ssh::exec_ssh(&cfg, cmd, 15).await?;
+        Ok("DSCP-приоритет игр отключён".into())
     }
-    .into())
 }
 
 #[tauri::command]
@@ -1061,7 +1122,7 @@ async fn run_speedtest(cfg: RouterConfig, server: String) -> Result<SpeedtestRes
         .build()
         .map_err(|e| e.to_string())?;
 
-    // 2. Multi-threaded Download (4 parallel streams x 10 MB)
+    // 2. Multi-threaded Download (4 parallel streams x 10 MB) + Loaded Ping (Bufferbloat)
     let dl_start = std::time::Instant::now();
     let dl_futs = (0..4).map(|_| {
         let cl = client.clone();
@@ -1073,8 +1134,43 @@ async fn run_speedtest(cfg: RouterConfig, server: String) -> Result<SpeedtestRes
             }
         }
     });
-    let dl_bytes: u64 = futures::future::join_all(dl_futs).await.into_iter().sum();
+    let loaded_ping_fut = async {
+        ssh::exec_ssh(&cfg, &format!("ping -c 3 -W 1 {ping_host} 2>&1"), 8)
+            .await
+            .unwrap_or_default()
+    };
+    let (dl_vec, loaded_ping_out) = tokio::join!(futures::future::join_all(dl_futs), loaded_ping_fut);
+    let dl_bytes: u64 = dl_vec.into_iter().sum();
     let dl_secs = dl_start.elapsed().as_secs_f64().max(0.05);
+
+    let mut l_sum = 0.0;
+    let mut l_ok = 0.0;
+    for line in loaded_ping_out.lines() {
+        if let Some(idx) = line.find("time=") {
+            if let Some(tok) = line[idx + 5..].split_whitespace().next() {
+                if let Ok(ms) = tok.trim_end_matches("ms").parse::<f64>() {
+                    l_sum += ms;
+                    l_ok += 1.0;
+                }
+            }
+        }
+    }
+    let loaded_ping_ms = if l_ok > 0.0 { l_sum / l_ok } else { ping_ms };
+    let bufferbloat_ms = (loaded_ping_ms - ping_ms).max(0.0);
+    let bufferbloat_grade = if bufferbloat_ms < 5.0 {
+        "A+"
+    } else if bufferbloat_ms < 30.0 {
+        "A"
+    } else if bufferbloat_ms < 60.0 {
+        "B"
+    } else if bufferbloat_ms < 200.0 {
+        "C"
+    } else if bufferbloat_ms < 400.0 {
+        "D"
+    } else {
+        "F"
+    }
+    .to_string();
     let download_mbps = (dl_bytes as f64 * 8.0) / (dl_secs * 1_000_000.0);
 
     // 3. Multi-threaded Upload (4 parallel streams x 4 MB)
@@ -1104,6 +1200,9 @@ async fn run_speedtest(cfg: RouterConfig, server: String) -> Result<SpeedtestRes
     Ok(SpeedtestResult {
         server_name: server_name.to_string(),
         ping_ms,
+        loaded_ping_ms,
+        bufferbloat_ms,
+        bufferbloat_grade,
         download_mbps,
         upload_mbps,
         timestamp,
