@@ -274,6 +274,11 @@ export default function App() {
   const [busyMsg, setBusyMsg] = useState<string | null>(null);
   const [dscpPort, setDscpPort] = useState<string>("3074");
   const [dscpIp, setDscpIp] = useState<string>("");
+  const [natStatus, setNatStatus] = useState<string | null>(null);
+  const [dnsOut, setDnsOut] = useState<string | null>(null);
+  const [sshCmd, setSshCmd] = useState<string>("tc -s qdisc show");
+  const [sshBusy, setSshBusy] = useState<boolean>(false);
+  const [wifiList, setWifiList] = useState<[string, string][] | null>(null);
   const [alertsEnabled, setAlertsEnabled] = useState<boolean>(() => {
     try {
       return localStorage.getItem("rp_alerts") !== "0";
@@ -1154,7 +1159,7 @@ export default function App() {
               className={`flex items-center justify-between rounded-xl border px-3.5 py-2.5 ${subCard}`}
             >
               <div className="text-xs">
-                <span className={textMain}>Версия: v1.4.0</span>
+                <span className={textMain}>Версия: v1.7.0</span>
                 {updateInfo?.has_update && (
                   <span className="ml-2 rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-medium text-emerald-500">
                     Доступна v{updateInfo.latest_version}
@@ -1787,6 +1792,106 @@ export default function App() {
                     ))}
                   </datalist>
                 </div>
+              </div>
+            </div>
+
+            {/* NAT Type Open (UDP 3074) + Gaming DNS */}
+            <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
+              <div className={`rounded-2xl border p-4 ${card}`}>
+                <div className="flex items-center justify-between gap-2">
+                  <div>
+                    <div className={`text-sm font-semibold ${textMain}`}>
+                      NAT Type: Open (UDP 3074)
+                    </div>
+                    <div className={`mt-0.5 text-[11px] ${textMuted}`}>
+                      {natStatus === null
+                        ? "Проверка проброса порта Warzone / CoD на ваш ПК"
+                        : natStatus.startsWith("OPEN:")
+                        ? `Открыт → ${natStatus.split(":")[1] || "LAN"}`
+                        : "Проброс UDP 3074 не найден (возможен Moderate/Strict NAT)"}
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      onClick={async () => {
+                        setBusyMsg("Проверяю NAT 3074...");
+                        try {
+                          const res = await invoke<string>("check_nat_3074", { cfg });
+                          setNatStatus(res);
+                          showToast(res.startsWith("OPEN:") ? "NAT 3074 открыт!" : "Проброс 3074 не найден");
+                        } catch (e) {
+                          showToast(`Ошибка: ${e}`);
+                        } finally {
+                          setBusyMsg(null);
+                        }
+                      }}
+                      disabled={!!busyMsg}
+                      className={`rounded-lg border px-2.5 py-1.5 text-xs font-medium ${card} hover:border-blue-500/40 disabled:opacity-50`}
+                    >
+                      Проверить
+                    </button>
+                    {natStatus === "CLOSED" && (
+                      <button
+                        onClick={async () => {
+                          const ip = dscpIp || "192.168.1.105";
+                          setBusyMsg(`Открываю UDP 3074 → ${ip}...`);
+                          try {
+                            const msg = await invoke<string>("set_nat_3074", {
+                              cfg,
+                              enable: true,
+                              destIp: ip,
+                            });
+                            showToast(msg);
+                            setNatStatus(`OPEN:${ip}:rp_nat_3074`);
+                          } catch (e) {
+                            showToast(`Ошибка: ${e}`);
+                          } finally {
+                            setBusyMsg(null);
+                          }
+                        }}
+                        disabled={!!busyMsg}
+                        className="rounded-lg bg-emerald-600 px-2.5 py-1.5 text-xs font-medium text-white hover:bg-emerald-500 disabled:opacity-50"
+                      >
+                        Открыть 3074
+                      </button>
+                    )}
+                  </div>
+                </div>
+              </div>
+
+              <div className={`rounded-2xl border p-4 ${card}`}>
+                <div className="flex items-center justify-between gap-2">
+                  <div>
+                    <div className={`text-sm font-semibold ${textMain}`}>
+                      Проверка игрового DNS
+                    </div>
+                    <div className={`mt-0.5 text-[11px] ${textMuted}`}>
+                      Battle.net, EAC, Discord, Steam — проверка резолва с роутера
+                    </div>
+                  </div>
+                  <button
+                    onClick={async () => {
+                      setBusyMsg("Проверяю игровой DNS...");
+                      try {
+                        const out = await invoke<string>("check_gaming_dns", { cfg });
+                        setDnsOut(out.trim());
+                      } catch (e) {
+                        showToast(`Ошибка: ${e}`);
+                      } finally {
+                        setBusyMsg(null);
+                      }
+                    }}
+                    disabled={!!busyMsg}
+                    className={`rounded-lg border px-2.5 py-1.5 text-xs font-medium ${card} hover:border-blue-500/40 disabled:opacity-50`}
+                  >
+                    Проверить DNS
+                  </button>
+                </div>
+                {dnsOut && (
+                  <pre className={`mt-2.5 overflow-auto rounded-lg border p-2 font-mono text-[10px] leading-relaxed ${subCard} ${textMain}`}>
+                    {dnsOut}
+                  </pre>
+                )}
               </div>
             </div>
 
@@ -2647,6 +2752,12 @@ export default function App() {
                     <div className="mt-0.5 text-lg font-semibold text-emerald-500">
                       {speedHistory[0].download_mbps.toFixed(1)} Мбит/с
                     </div>
+                    {speedHistory[1] && (
+                      <div className={`text-[10px] ${speedHistory[0].download_mbps >= speedHistory[1].download_mbps ? "text-emerald-500" : "text-rose-400"}`}>
+                        {speedHistory[0].download_mbps >= speedHistory[1].download_mbps ? "+" : ""}
+                        {(speedHistory[0].download_mbps - speedHistory[1].download_mbps).toFixed(1)} к прошл.
+                      </div>
+                    )}
                   </div>
                   <div className={`rounded-xl border p-3 ${subCard}`}>
                     <div className={`text-[11px] ${textMuted}`}>Исходящая (↑)</div>
@@ -2838,6 +2949,164 @@ export default function App() {
                   </div>
                 </button>
               ))}
+            </div>
+
+            {/* SSH Terminal + Packages + Wi-Fi QR */}
+            <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+              <div className={`rounded-2xl border p-4 ${card}`}>
+                <div className="mb-2 flex items-center justify-between">
+                  <div className={`text-sm font-semibold ${textMain}`}>
+                    SSH-терминал OpenWrt
+                  </div>
+                  <span className={`text-[11px] ${textMuted}`}>быстрые команды</span>
+                </div>
+                <div className="mb-2.5 flex flex-wrap gap-1.5">
+                  {[
+                    { label: "CAKE очереди", cmd: "tc -s qdisc show" },
+                    { label: "fw4 check", cmd: "fw4 check 2>&1 && echo OK" },
+                    { label: "Логи (40)", cmd: "logread -l 40" },
+                    { label: "Диск", cmd: "df -h" },
+                    { label: "Маршруты", cmd: "ip route" },
+                    { label: "Плата", cmd: "ubus call system board" },
+                  ].map((q) => (
+                    <button
+                      key={q.label}
+                      onClick={async () => {
+                        setSshCmd(q.cmd);
+                        setSshBusy(true);
+                        try {
+                          const out = await invoke<string>("run_ssh_command", {
+                            cfg,
+                            command: q.cmd,
+                          });
+                          setDiagOut(`$ ${q.cmd}\n${out}`);
+                        } catch (e) {
+                          setDiagOut(`Ошибка: ${e}`);
+                        } finally {
+                          setSshBusy(false);
+                        }
+                      }}
+                      disabled={sshBusy}
+                      className={`rounded-lg border px-2 py-1 text-[11px] font-medium ${subCard} ${textMain} hover:border-blue-500/40 disabled:opacity-50`}
+                    >
+                      {q.label}
+                    </button>
+                  ))}
+                </div>
+                <div className="flex gap-2">
+                  <input
+                    type="text"
+                    value={sshCmd}
+                    onChange={(e) => setSshCmd(e.target.value)}
+                    onKeyDown={async (e) => {
+                      if (e.key === "Enter" && !sshBusy) {
+                        setSshBusy(true);
+                        try {
+                          const out = await invoke<string>("run_ssh_command", {
+                            cfg,
+                            command: sshCmd,
+                          });
+                          setDiagOut(`$ ${sshCmd}\n${out}`);
+                        } catch (err) {
+                          setDiagOut(`Ошибка: ${err}`);
+                        } finally {
+                          setSshBusy(false);
+                        }
+                      }
+                    }}
+                    placeholder="Введите команду OpenWrt..."
+                    className={`flex-1 rounded-xl border px-3 py-1.5 font-mono text-xs outline-none ${inputCls}`}
+                  />
+                  <button
+                    onClick={async () => {
+                      setSshBusy(true);
+                      try {
+                        const out = await invoke<string>("run_ssh_command", {
+                          cfg,
+                          command: sshCmd,
+                        });
+                        setDiagOut(`$ ${sshCmd}\n${out}`);
+                      } catch (err) {
+                        setDiagOut(`Ошибка: ${err}`);
+                      } finally {
+                        setSshBusy(false);
+                      }
+                    }}
+                    disabled={sshBusy}
+                    className="rounded-xl bg-blue-600 px-3.5 py-1.5 text-xs font-medium text-white hover:bg-blue-500 disabled:opacity-50"
+                  >
+                    {sshBusy ? "..." : "Выполнить"}
+                  </button>
+                </div>
+              </div>
+
+              <div className={`rounded-2xl border p-4 ${card}`}>
+                <div className={`text-sm font-semibold ${textMain}`}>
+                  Пакеты OpenWrt и Wi-Fi QR
+                </div>
+                <div className={`mt-0.5 text-[11px] ${textMuted}`}>
+                  Аудит версий (apk / opkg) и быстрый QR-код подключения для гостей
+                </div>
+                <div className="mt-3 flex flex-wrap gap-2">
+                  <button
+                    onClick={async () => {
+                      setBusyMsg("Проверяю версии пакетов...");
+                      try {
+                        const out = await invoke<string>("check_router_packages", { cfg });
+                        setDiagOut(out);
+                      } catch (e) {
+                        showToast(`Ошибка: ${e}`);
+                      } finally {
+                        setBusyMsg(null);
+                      }
+                    }}
+                    disabled={!!busyMsg}
+                    className={`rounded-xl border px-3 py-2 text-xs font-medium ${subCard} ${textMain} hover:border-blue-500/40 disabled:opacity-50`}
+                  >
+                    Версии OpenWrt / пакетов
+                  </button>
+                  <button
+                    onClick={async () => {
+                      setBusyMsg("Читаю Wi-Fi с роутера...");
+                      try {
+                        const list = await invoke<[string, string][]>("get_wifi_credentials", { cfg });
+                        setWifiList(list);
+                        if (!list.length) showToast("Активных Wi-Fi сетей не найдено");
+                      } catch (e) {
+                        showToast(`Ошибка: ${e}`);
+                      } finally {
+                        setBusyMsg(null);
+                      }
+                    }}
+                    disabled={!!busyMsg}
+                    className={`rounded-xl border px-3 py-2 text-xs font-medium ${subCard} ${textMain} hover:border-emerald-500/40 disabled:opacity-50`}
+                  >
+                    Wi-Fi QR для гостей
+                  </button>
+                </div>
+                {wifiList && wifiList.length > 0 && (
+                  <div className="mt-3 flex flex-wrap gap-3">
+                    {wifiList.map(([ssid, key]) => {
+                      const qrData = encodeURIComponent(`WIFI:T:WPA;S:${ssid};P:${key};;`);
+                      return (
+                        <div key={ssid} className={`flex items-center gap-3 rounded-xl border p-2.5 ${subCard}`}>
+                          <img
+                            src={`https://api.qrserver.com/v1/create-qr-code/?size=88x88&data=${qrData}`}
+                            alt={`QR ${ssid}`}
+                            className="h-20 w-20 rounded-lg bg-white p-1"
+                          />
+                          <div className="text-xs">
+                            <div className={`font-semibold ${textMain}`}>{ssid}</div>
+                            <div className={`mt-0.5 font-mono text-[11px] ${textMuted}`}>
+                              {key ? "Пароль скрыт в QR" : "Открытая сеть"}
+                            </div>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
             </div>
 
             {/* Console Output */}

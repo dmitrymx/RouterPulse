@@ -625,7 +625,7 @@ async fn set_game_dscp(
         }
 
         let mut parts = vec![
-            "uci -q delete firewall.rp_game_dscp".to_string(),
+            "(uci -q delete firewall.rp_game_dscp || true)".to_string(),
             "uci set firewall.rp_game_dscp=rule".to_string(),
             "uci set firewall.rp_game_dscp.name='RouterPulse Game DSCP'".to_string(),
             "uci set firewall.rp_game_dscp.family='ipv4'".to_string(),
@@ -655,6 +655,105 @@ async fn set_game_dscp(
         ssh::exec_ssh(&cfg, cmd, 15).await?;
         Ok("DSCP-приоритет игр отключён".into())
     }
+}
+
+#[tauri::command]
+async fn check_nat_3074(cfg: RouterConfig) -> Result<String, String> {
+    let cmd = r#"
+for s in $(uci show firewall | grep "=redirect" | cut -d. -f2 | cut -d= -f1); do
+  p=$(uci -q get firewall.$s.src_dport)
+  case "$p" in
+    *3074*)
+      ip=$(uci -q get firewall.$s.dest_ip)
+      en=$(uci -q get firewall.$s.enabled)
+      [ "$en" != "0" ] && echo "OPEN:$ip:$s" && exit 0
+      ;;
+  esac
+done
+echo "CLOSED"
+"#;
+    let out = ssh::exec_ssh(&cfg, cmd, 10).await?;
+    Ok(out.trim().to_string())
+}
+
+#[tauri::command]
+async fn set_nat_3074(cfg: RouterConfig, enable: bool, dest_ip: String) -> Result<String, String> {
+    let ip_clean = dest_ip.trim();
+    if enable {
+        if ip_clean.is_empty() || !ip_clean.chars().all(|c| c.is_ascii_digit() || c == '.') {
+            return Err("Укажите корректный IPv4-адрес ПК (например 192.168.1.105)".into());
+        }
+        let cmd = format!(
+            "(uci -q delete firewall.rp_nat_3074 || true) && uci set firewall.rp_nat_3074=redirect && uci set firewall.rp_nat_3074.name='RouterPulse CoD NAT 3074' && uci set firewall.rp_nat_3074.src='wan' && uci set firewall.rp_nat_3074.dest='lan' && uci set firewall.rp_nat_3074.proto='udp' && uci set firewall.rp_nat_3074.src_dport='3074' && uci set firewall.rp_nat_3074.dest_ip='{ip_clean}' && uci set firewall.rp_nat_3074.dest_port='3074' && uci set firewall.rp_nat_3074.target='DNAT' && uci set firewall.rp_nat_3074.enabled='1' && uci commit firewall && /etc/init.d/firewall reload 2>&1"
+        );
+        ssh::exec_ssh(&cfg, &cmd, 15).await?;
+        Ok(format!("Проброс UDP 3074 → {ip_clean} (NAT Open) включён!"))
+    } else {
+        let cmd = "(uci -q delete firewall.rp_nat_3074 || true) && uci commit firewall && /etc/init.d/firewall reload 2>&1";
+        ssh::exec_ssh(&cfg, cmd, 15).await?;
+        Ok("Проброс UDP 3074 (RouterPulse) удалён".into())
+    }
+}
+
+#[tauri::command]
+async fn check_gaming_dns(cfg: RouterConfig) -> Result<String, String> {
+    let cmd = r#"
+for d in eu.actual.battle.net prod.eac-cdn.com discord.com store.steampowered.com; do
+  ip=$(nslookup "$d" 2>/dev/null | awk '/^Address/{a=$NF} END{print a}')
+  [ -n "$ip" ] && echo "OK  $d -> $ip" || echo "ERR $d -> не резолвится"
+done
+"#;
+    ssh::exec_ssh(&cfg, cmd, 15).await
+}
+
+#[tauri::command]
+async fn run_ssh_command(cfg: RouterConfig, command: String) -> Result<String, String> {
+    let trimmed = command.trim();
+    if trimmed.is_empty() {
+        return Err("Введите команду".into());
+    }
+    ssh::exec_ssh(&cfg, trimmed, 20).await
+}
+
+#[tauri::command]
+async fn check_router_packages(cfg: RouterConfig) -> Result<String, String> {
+    let cmd = r#"
+. /etc/openwrt_release 2>/dev/null
+echo "OpenWrt: ${DISTRIB_DESCRIPTION:-unknown} (${DISTRIB_TARGET:-unknown})"
+echo "Kernel:  $(uname -r)"
+echo ""
+if command -v apk >/dev/null 2>&1; then
+  echo "Менеджер пакетов: apk (OpenWrt 25+)"
+  apk list -I 2>/dev/null | grep -iE '^(forkop|podkop|nikki|mihomo|sing-box|zapret|sqm-scripts|amneziawg)' | sort
+elif command -v opkg >/dev/null 2>&1; then
+  echo "Менеджер пакетов: opkg"
+  opkg list-installed 2>/dev/null | grep -iE '^(forkop|podkop|nikki|mihomo|sing-box|zapret|sqm-scripts|amneziawg)' | sort
+fi
+"#;
+    ssh::exec_ssh(&cfg, cmd, 15).await
+}
+
+#[tauri::command]
+async fn get_wifi_credentials(cfg: RouterConfig) -> Result<Vec<(String, String)>, String> {
+    let cmd = r#"
+for s in $(uci show wireless | grep "=wifi-iface" | cut -d. -f2 | cut -d= -f1); do
+  mode=$(uci -q get wireless.$s.mode)
+  dis=$(uci -q get wireless.$s.disabled)
+  [ "$mode" = "ap" ] && [ "$dis" != "1" ] && {
+    ssid=$(uci -q get wireless.$s.ssid)
+    key=$(uci -q get wireless.$s.key)
+    [ -n "$ssid" ] && echo "$ssid|||$key"
+  }
+done | sort -u
+"#;
+    let out = ssh::exec_ssh(&cfg, cmd, 10).await?;
+    let mut res = Vec::new();
+    for line in out.lines() {
+        if let Some((ssid, key)) = line.split_once("|||") {
+            res.push((ssid.trim().to_string(), key.trim().to_string()));
+        }
+    }
+    Ok(res)
 }
 
 #[tauri::command]
@@ -1474,6 +1573,12 @@ pub fn run() {
             close_connection,
             close_all_connections,
             set_game_dscp,
+            check_nat_3074,
+            set_nat_3074,
+            check_gaming_dns,
+            run_ssh_command,
+            check_router_packages,
+            get_wifi_credentials,
             set_device_block,
             set_night_schedule,
             pin_static_ip,
