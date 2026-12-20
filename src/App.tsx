@@ -290,9 +290,17 @@ export default function App() {
   const knownMacsRef = useRef<Set<string> | null>(null);
   const lastTempAlertRef = useRef<number>(0);
 
+  const isMac =
+    typeof navigator !== "undefined" &&
+    /mac/i.test(navigator.platform || navigator.userAgent);
+
   const sendAlert = (title: string, body: string) => {
     if (!alertsEnabled) return;
     showToast(`${title}: ${body}`);
+    if (isMac) {
+      invoke("send_notification", { title, body }).catch(() => {});
+      return;
+    }
     try {
       if (typeof Notification !== "undefined") {
         if (Notification.permission === "granted") {
@@ -420,9 +428,17 @@ export default function App() {
       return;
     }
     setUpdatingApp(true);
-    showToast("Скачиваю обновление, программа перезапустится...");
+    showToast(
+      isMac
+        ? "Скачиваю .dmg образ обновления..."
+        : "Скачиваю обновление, программа перезапустится..."
+    );
     try {
       await invoke("apply_app_update", { downloadUrl: updateInfo.download_url });
+      if (isMac) {
+        showToast("Образ .dmg открыт — перетащите RouterPulse в «Программы»");
+        setUpdatingApp(false);
+      }
     } catch (e) {
       showToast(`Ошибка обновления: ${e}`);
       setUpdatingApp(false);
@@ -535,7 +551,13 @@ export default function App() {
     try {
       await invoke("set_autostart", { enable: next });
       setAutostart(next);
-      showToast(next ? "Автозапуск с Windows включён" : "Автозапуск отключён");
+      showToast(
+        next
+          ? isMac
+            ? "Автозапуск с macOS включён"
+            : "Автозапуск с Windows включён"
+          : "Автозапуск отключён"
+      );
     } catch (e) {
       showToast(`Ошибка: ${e}`);
     }
@@ -1059,7 +1081,7 @@ export default function App() {
               className={`flex items-center justify-between rounded-xl border px-3.5 py-2.5 ${subCard}`}
             >
               <span className={`text-xs ${textMain}`}>
-                Запускать вместе с Windows
+                {isMac ? "Запускать вместе с macOS" : "Запускать вместе с Windows"}
               </span>
               <button
                 type="button"

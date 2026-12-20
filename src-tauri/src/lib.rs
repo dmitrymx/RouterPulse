@@ -158,53 +158,145 @@ fn save_router_config(cfg: RouterConfig) -> Result<(), String> {
     config::save_config(&cfg)
 }
 
+#[cfg(target_os = "macos")]
+fn macos_launch_agent_path() -> Result<std::path::PathBuf, String> {
+    let home = dirs::home_dir().ok_or("Не удалось определить домашнюю директорию")?;
+    Ok(home
+        .join("Library")
+        .join("LaunchAgents")
+        .join("com.routerpulse.app.plist"))
+}
+
+#[cfg(target_os = "macos")]
+fn xml_escape(input: &str) -> String {
+    input
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
 #[tauri::command]
 fn get_autostart() -> bool {
-    let out = Command::new("reg")
-        .args([
-            "query",
-            r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
-            "/v",
-            "RouterPulse",
-        ])
-        .output();
-    matches!(out, Ok(o) if o.status.success())
+    #[cfg(target_os = "windows")]
+    {
+        let out = Command::new("reg")
+            .args([
+                "query",
+                r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
+                "/v",
+                "RouterPulse",
+            ])
+            .output();
+        matches!(out, Ok(o) if o.status.success())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos_launch_agent_path()
+            .map(|p| p.exists())
+            .unwrap_or(false)
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        false
+    }
 }
 
 #[tauri::command]
 fn set_autostart(enable: bool) -> Result<(), String> {
-    if enable {
-        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-        let exe_str = format!("\"{}\"", exe.display());
-        let status = Command::new("reg")
-            .args([
-                "add",
-                r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
-                "/v",
-                "RouterPulse",
-                "/t",
-                "REG_SZ",
-                "/d",
-                &exe_str,
-                "/f",
-            ])
-            .status()
-            .map_err(|e| e.to_string())?;
-        if !status.success() {
-            return Err("Не удалось добавить в автозапуск".into());
+    #[cfg(target_os = "windows")]
+    {
+        if enable {
+            let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+            let exe_str = format!("\"{}\"", exe.display());
+            let status = Command::new("reg")
+                .args([
+                    "add",
+                    r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
+                    "/v",
+                    "RouterPulse",
+                    "/t",
+                    "REG_SZ",
+                    "/d",
+                    &exe_str,
+                    "/f",
+                ])
+                .status()
+                .map_err(|e| e.to_string())?;
+            if !status.success() {
+                return Err("Не удалось добавить в автозапуск".into());
+            }
+        } else {
+            let _ = Command::new("reg")
+                .args([
+                    "delete",
+                    r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
+                    "/v",
+                    "RouterPulse",
+                    "/f",
+                ])
+                .status();
         }
-    } else {
-        let _ = Command::new("reg")
-            .args([
-                "delete",
-                r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
-                "/v",
-                "RouterPulse",
-                "/f",
-            ])
-            .status();
+        Ok(())
     }
-    Ok(())
+    #[cfg(target_os = "macos")]
+    {
+        let plist_path = macos_launch_agent_path()?;
+        if enable {
+            if let Some(parent) = plist_path.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+            let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+            let exe_escaped = xml_escape(&exe.display().to_string());
+            let plist = format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.routerpulse.app</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>{exe_escaped}</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <false/>
+</dict>
+</plist>
+"#
+            );
+            std::fs::write(&plist_path, plist).map_err(|e| e.to_string())?;
+        } else if plist_path.exists() {
+            std::fs::remove_file(&plist_path).map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        let _ = enable;
+        Err("Автозапуск поддерживается только на Windows и macOS".into())
+    }
+}
+
+#[tauri::command]
+fn send_notification(title: String, body: String) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        let script = "on run argv\ndisplay notification (item 2 of argv) with title (item 1 of argv)\nend run";
+        Command::new("osascript")
+            .args(["-e", script, "--", &title, &body])
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (title, body);
+        Ok(())
+    }
 }
 
 #[tauri::command]
@@ -911,10 +1003,27 @@ fn open_url(url: String) -> Result<(), String> {
     if !url.starts_with("http://") && !url.starts_with("https://") {
         return Err("Недопустимый URL".into());
     }
-    Command::new("cmd")
-        .args(["/C", "start", "", &url])
-        .spawn()
-        .map_err(|e| e.to_string())?;
+    #[cfg(target_os = "windows")]
+    {
+        Command::new("cmd")
+            .args(["/C", "start", "", &url])
+            .spawn()
+            .map_err(|e| e.to_string())?;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Command::new("open")
+            .arg(&url)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        Command::new("xdg-open")
+            .arg(&url)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+    }
     Ok(())
 }
 
@@ -1108,14 +1217,56 @@ async fn check_app_update() -> Result<AppUpdateInfo, String> {
         .get("assets")
         .and_then(|a| a.as_array())
         .and_then(|arr| {
-            arr.iter().find_map(|item| {
-                let name = item.get("name")?.as_str()?;
-                if name.ends_with(".exe") {
-                    item.get("browser_download_url")?.as_str().map(|s| s.to_string())
-                } else {
-                    None
-                }
-            })
+            #[cfg(target_os = "windows")]
+            {
+                arr.iter().find_map(|item| {
+                    let name = item.get("name")?.as_str()?;
+                    if name.ends_with(".exe") {
+                        item.get("browser_download_url")?.as_str().map(|s| s.to_string())
+                    } else {
+                        None
+                    }
+                })
+            }
+            #[cfg(target_os = "macos")]
+            {
+                let dmgs: Vec<(&str, &str)> = arr
+                    .iter()
+                    .filter_map(|item| {
+                        let name = item.get("name")?.as_str()?;
+                        if !name.to_lowercase().ends_with(".dmg") {
+                            return None;
+                        }
+                        let url = item.get("browser_download_url")?.as_str()?;
+                        Some((name, url))
+                    })
+                    .collect();
+
+                let arch = std::env::consts::ARCH;
+                let arch_match = dmgs.iter().find(|(name, _)| {
+                    let lower = name.to_lowercase();
+                    if arch == "aarch64" {
+                        lower.contains("aarch64") || lower.contains("arm64")
+                    } else if arch == "x86_64" {
+                        lower.contains("x86_64") || lower.contains("x64") || lower.contains("amd64")
+                    } else {
+                        false
+                    }
+                });
+                let universal_match = dmgs
+                    .iter()
+                    .find(|(name, _)| name.to_lowercase().contains("universal"));
+
+                arch_match
+                    .or(universal_match)
+                    .or_else(|| dmgs.first())
+                    .map(|(_, url)| (*url).to_string())
+            }
+            #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+            {
+                let _ = arr;
+                None
+            }
         });
 
     let parse_ver = |s: &str| -> (u32, u32, u32) {
@@ -1138,41 +1289,101 @@ async fn apply_app_update(app: tauri::AppHandle, download_url: String) -> Result
     if !download_url.starts_with("https://github.com/") {
         return Err("Недопустимый URL обновления".into());
     }
-    let cur_exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    let new_exe = cur_exe.with_extension("new.exe");
 
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(60))
-        .user_agent("RouterPulse-Updater")
-        .build()
-        .map_err(|e| e.to_string())?;
-    let bytes = client
-        .get(&download_url)
-        .send()
-        .await
-        .map_err(|e| format!("Ошибка загрузки: {e}"))?
-        .bytes()
-        .await
-        .map_err(|e| format!("Ошибка чтения файла: {e}"))?;
+    #[cfg(target_os = "windows")]
+    {
+        let cur_exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        let new_exe = cur_exe.with_extension("new.exe");
 
-    if bytes.len() < 100_000 {
-        return Err("Скачанный файл повреждён".into());
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(60))
+            .user_agent("RouterPulse-Updater")
+            .build()
+            .map_err(|e| e.to_string())?;
+        let bytes = client
+            .get(&download_url)
+            .send()
+            .await
+            .map_err(|e| format!("Ошибка загрузки: {e}"))?
+            .bytes()
+            .await
+            .map_err(|e| format!("Ошибка чтения файла: {e}"))?;
+
+        if bytes.len() < 100_000 {
+            return Err("Скачанный файл повреждён".into());
+        }
+        std::fs::write(&new_exe, &bytes).map_err(|e| format!("Ошибка записи: {e}"))?;
+
+        let ps = format!(
+            "Start-Sleep -Seconds 1; Move-Item -Force '{}' '{}'; Start-Process '{}'",
+            new_exe.display(),
+            cur_exe.display(),
+            cur_exe.display()
+        );
+        Command::new("powershell")
+            .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &ps])
+            .spawn()
+            .map_err(|e| format!("Ошибка запуска обновлятеля: {e}"))?;
+
+        app.exit(0);
+        Ok(())
     }
-    std::fs::write(&new_exe, &bytes).map_err(|e| format!("Ошибка записи: {e}"))?;
 
-    let ps = format!(
-        "Start-Sleep -Seconds 1; Move-Item -Force '{}' '{}'; Start-Process '{}'",
-        new_exe.display(),
-        cur_exe.display(),
-        cur_exe.display()
-    );
-    Command::new("powershell")
-        .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &ps])
-        .spawn()
-        .map_err(|e| format!("Ошибка запуска обновлятеля: {e}"))?;
+    #[cfg(target_os = "macos")]
+    {
+        let _ = app;
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(120))
+            .user_agent("RouterPulse-Updater")
+            .build()
+            .map_err(|e| e.to_string())?;
+        let bytes = client
+            .get(&download_url)
+            .send()
+            .await
+            .map_err(|e| format!("Ошибка загрузки: {e}"))?
+            .bytes()
+            .await
+            .map_err(|e| format!("Ошибка чтения файла: {e}"))?;
 
-    app.exit(0);
-    Ok(())
+        if bytes.len() < 100_000 {
+            return Err("Скачанный файл повреждён".into());
+        }
+
+        let raw_name = download_url
+            .rsplit('/')
+            .next()
+            .unwrap_or("RouterPulse-update.dmg")
+            .split('?')
+            .next()
+            .unwrap_or("RouterPulse-update.dmg");
+        let safe_name: String = raw_name
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '.' || *c == '-' || *c == '_')
+            .collect();
+        let file_name = if safe_name.to_lowercase().ends_with(".dmg") {
+            safe_name
+        } else {
+            "RouterPulse-update.dmg".to_string()
+        };
+
+        let target_dir = dirs::download_dir().unwrap_or_else(std::env::temp_dir);
+        let dmg_path = target_dir.join(file_name);
+        std::fs::write(&dmg_path, &bytes).map_err(|e| format!("Ошибка сохранения DMG: {e}"))?;
+
+        Command::new("open")
+            .arg(&dmg_path)
+            .spawn()
+            .map_err(|e| format!("Ошибка открытия DMG: {e}"))?;
+
+        Ok(())
+    }
+
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        let _ = (app, download_url);
+        Err("Автообновление не поддерживается на этой платформе".into())
+    }
 }
 
 #[tauri::command]
@@ -1564,6 +1775,7 @@ pub fn run() {
             save_router_config,
             get_autostart,
             set_autostart,
+            send_notification,
             test_connection,
             fetch_router_stats,
             get_proxies,
@@ -1599,6 +1811,18 @@ pub fn run() {
             restart_forkop,
             reboot_router
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running RouterPulse");
+        .build(tauri::generate_context!())
+        .expect("error while building RouterPulse")
+        .run(|app_handle, event| {
+            #[cfg(target_os = "macos")]
+            if let tauri::RunEvent::Reopen { .. } = event {
+                if let Some(w) = app_handle.get_webview_window("main") {
+                    let _ = w.show();
+                    let _ = w.unminimize();
+                    let _ = w.set_focus();
+                }
+            }
+            #[cfg(not(target_os = "macos"))]
+            let _ = (app_handle, event);
+        });
 }
