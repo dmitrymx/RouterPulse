@@ -75,41 +75,22 @@
 В [Issues](https://github.com/dmitrymx/RouterPulse/issues/new) укажите модель роутера, версию OpenWrt, название прокси, версию RouterPulse, шаги и ожидаемый результат. Скройте IP, MAC, домены и данные доступа.
 
 
-## Сборка основной ветки · Windows и macOS
+## Сборка Windows 2.0 RC1
 
-### Общие требования
-- **Node.js** 18+ и **npm**
-- **Rust** (установка через [rustup.rs](https://rustup.rs))
+Нужны Node.js 24+, Rust MSVC, Microsoft C++ Build Tools, Windows SDK и WebView2.
 
-### Windows
-Дополнительно требуются **Microsoft C++ Build Tools** и **WebView2** (предустановлен в Windows 10/11):
-
-```bash
-npm install
-npm run tauri build
+```powershell
+git clone --branch windows-2.0-rc https://github.com/dmitrymx/RouterPulse.git
+cd RouterPulse
+npm ci
+npx tsc --noEmit
+npm run build
+node --test tests/*.test.mjs
+cargo test --locked --release --lib --manifest-path src-tauri/Cargo.toml
+cargo build --locked --release --manifest-path src-tauri/Cargo.toml
 ```
 
-Готовый установщик появится в `src-tauri/target/release/bundle/nsis/`.
-
-### macOS
-Дополнительно требуются **Xcode Command Line Tools** (`xcode-select --install`):
-
-```bash
-npm install
-npm run tauri build
-```
-
-Кросс-компиляция под Intel (на Apple Silicon):
-
-```bash
-rustup target add x86_64-apple-darwin
-npm run tauri build -- --target x86_64-apple-darwin
-```
-
-Готовые образы `.dmg` и `.app` появятся в `src-tauri/target/release/bundle/dmg/` и `src-tauri/target/release/bundle/macos/`.
+Исполняемый файл находится в `src-tauri/target/release/router-pulse.exe`. Интеграционный тест `live_read_only` пропущен по умолчанию. При явном запуске он использует настроенный профиль для проверки связи с роутером.
 
 ---
-
-## Автор
-
-Максимов Д.А. — [@dmitrymx](https://t.me/dmitrymx) • [mxmvdev.ru](https://mxmvdev.ru)
+Максимов Д.А. · [GitHub](https://github.com/dmitrymx) · [Сайт](https://mxmvdev.ru)

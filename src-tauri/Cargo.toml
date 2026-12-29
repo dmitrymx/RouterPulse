@@ -1,6 +1,6 @@
 [package]
 name = "router-pulse"
-version = "1.7.0"
+version = "2.0.0"
 description = "Lightweight OpenWrt & Forkop (sing-box) control center"
 edition = "2021"
 
@@ -16,6 +16,7 @@ default = ["custom-protocol"]
 custom-protocol = ["tauri/custom-protocol"]
 
 [dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_Security_Cryptography","Win32_Foundation"] }
 tauri = { version = "2", features = ["tray-icon", "image-png"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

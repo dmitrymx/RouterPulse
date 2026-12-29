@@ -1,3 +1,8 @@
+import {Session,useSession} from "./Session";
+import {History,GuestCode,useHistory} from "./History";
+import {ChartColumn,LockKeyhole,LockKeyholeOpen,ArrowUpRight} from "lucide-react";
+import {Monitor} from "./Monitor";
+import {route} from "./routes";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import {
@@ -54,7 +59,7 @@ import type {
   SpeedtestResult,
 } from "./types";
 
-type Tab = "dashboard" | "gaming" | "vpn" | "devices" | "tools" | "settings";
+type Tab = "history" | "dashboard" | "gaming" | "vpn" | "devices" | "tools" | "settings";
 
 const DEFAULT_CFG: RouterConfig = {
   host: "192.168.1.1",
@@ -123,12 +128,6 @@ function isGameHost(host: string): boolean {
     "xbox",
     "playstation",
   ].some((k) => h.includes(k));
-}
-
-function isVpnConn(c: ActiveConnection): boolean {
-  const joined = c.chains.join(" ").toLowerCase();
-  if (!joined) return false;
-  return !joined.includes("direct") && !joined.includes("bypass");
 }
 
 function delayBadge(delay: number | null | undefined, light: boolean) {
@@ -210,22 +209,39 @@ function SmoothAreaChart({
 
 export default function App() {
   const [theme, setTheme] = useState<"dark" | "light">(
-    () => (localStorage.getItem("rp_theme") as "dark" | "light") || "dark"
+    () => (localStorage.getItem("rp_theme") as "dark" | "light") || "light"
   );
   const light = theme === "light";
 
   const [cfg, setCfg] = useState<RouterConfig>(DEFAULT_CFG);
   const [configured, setConfigured] = useState(false);
+  const [panel,setPanel]=useState("Маршруты");
+  const [geo,setGeo]=useState(false);
+  const [gameIp,setGameIp]=useState(()=>localStorage.getItem("lab-device")||"");
+  const [privateIp,mask]=useState(()=>localStorage.getItem("lab-mask")!=="0");
+  const [pings,logPing]=useState<(JitterResult & {stamp:string})[]>([]);
+  const [lastSeen,seenAt]=useState(0);
+  const [clock,nowAt]=useState(Date.now);
+  const [watch,watchVpn]=useState(false);
+  const [events,addEvent]=useState<string[]>([]);
+  const previous=useRef(new Set<string>());
+  const generation=useRef(0);
+  const polling=useRef(false);
+  const savedCfg=useRef(DEFAULT_CFG);
+  const [unlockedUntil,unlock]=useState(0);
+  const writable=unlockedUntil>clock;
+  const [historyHost,trackHost]=useState("");
+  const history=useHistory(historyHost);
   const [loadingCfg, setLoadingCfg] = useState(true);
   const [tab, setTab] = useState<Tab>("dashboard");
   const [showPass, setShowPass] = useState(false);
   const [autostart, setAutostart] = useState(false);
   const [autoCheckUpdate, setAutoCheckUpdate] = useState(
-    () => localStorage.getItem("rp_auto_update") !== "0"
+    () => localStorage.getItem("rp_auto_update") === "1"
   );
   const [updateInfo, setUpdateInfo] = useState<AppUpdateInfo | null>(null);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
-  const [updatingApp, setUpdatingApp] = useState(false);
+
 
   const [testing, setTesting] = useState(false);
   const [testRes, setTestRes] = useState<ConnectionTestResult | null>(null);
@@ -240,6 +256,11 @@ export default function App() {
   const [conns, setConns] = useState<ConnectionsSnapshot | null>(null);
   const [selectedGroup, setSelectedGroup] = useState<string>("");
   const [pinging, setPinging] = useState(false);
+  const [stars,setStars]=useState<string[]>(()=>{
+    try{const a=JSON.parse(localStorage.getItem("rp-stars")||"[]");return Array.isArray(a)?a:[]}catch{return []}
+  });
+  const [switching,switchBusy]=useState(false);
+  const editDscp=useRef(false);
   const [delays, setDelays] = useState<Record<string, number | null>>({});
   const [vpnSearch, setVpnSearch] = useState("");
   const [sortByPing, setSortByPing] = useState(true);
@@ -290,17 +311,9 @@ export default function App() {
   const knownMacsRef = useRef<Set<string> | null>(null);
   const lastTempAlertRef = useRef<number>(0);
 
-  const isMac =
-    typeof navigator !== "undefined" &&
-    /mac/i.test(navigator.platform || navigator.userAgent);
-
   const sendAlert = (title: string, body: string) => {
     if (!alertsEnabled) return;
     showToast(`${title}: ${body}`);
-    if (isMac) {
-      invoke("send_notification", { title, body }).catch(() => {});
-      return;
-    }
     try {
       if (typeof Notification !== "undefined") {
         if (Notification.permission === "granted") {
@@ -318,7 +331,7 @@ export default function App() {
 
   useEffect(() => {
     if (!stats) return;
-    if (stats.services.game_dscp) {
+    if (stats.services.game_dscp&&!editDscp.current) {
       if (stats.services.game_dscp_port) setDscpPort(stats.services.game_dscp_port);
       if (stats.services.game_dscp_ip) setDscpIp(stats.services.game_dscp_ip);
     }
@@ -363,7 +376,7 @@ export default function App() {
   const [confirmReboot, setConfirmReboot] = useState(false);
 
   const prevWan = useRef<{ rx: number; tx: number; ts: number } | null>(null);
-  const knownMacs = useRef<Set<string> | null>(null);
+
   const [rxHistory, setRxHistory] = useState<number[]>(Array(28).fill(0));
   const [txHistory, setTxHistory] = useState<number[]>(Array(28).fill(0));
   const [rxSpeed, setRxSpeed] = useState(0);
@@ -380,6 +393,21 @@ export default function App() {
     setTimeout(() => setToast((cur) => (cur === msg ? null : cur)), 3200);
   };
 
+  const changeLock=async(enabled:boolean)=>{
+    if(enabled&&!window.confirm("Разрешить изменения на 10 минут? Переключение VPN, настройки сети и SSH-команды влияют на настоящий роутер."))return;
+    try{await invoke("allow_changes",{enabled});unlock(enabled?Date.now()+600000:0)}
+    catch(e){showToast(String(e))}
+  };
+  useEffect(()=>{
+    document.querySelector("main")?.scrollTo(0,0);
+    if(tab!=="tools")setWifiList(null);
+    if(tab==="settings"&&writable)void changeLock(false);
+  },[tab]);
+  useEffect(()=>{
+    if(!wifiList)return;
+    const id=setTimeout(()=>setWifiList(null),60000);
+    return ()=>clearTimeout(id);
+  },[wifiList]);
   const openExternal = (url: string) => {
     invoke("open_url", { url }).catch(() => {});
   };
@@ -392,12 +420,12 @@ export default function App() {
       .then(([saved, auto]) => {
         setAutostart(auto);
         if (saved && saved.host) {
-          setCfg({
+          setCfg(savedCfg.current = {
             ...DEFAULT_CFG,
             ...saved,
             device_names: saved.device_names ?? {},
           });
-          setConfigured(true);
+          trackHost(saved.host);setConfigured(true);
         }
       })
       .finally(() => setLoadingCfg(false));
@@ -422,28 +450,7 @@ export default function App() {
     }
   };
 
-  const handleApplyUpdate = async () => {
-    if (!updateInfo?.download_url) {
-      if (updateInfo?.release_url) openExternal(updateInfo.release_url);
-      return;
-    }
-    setUpdatingApp(true);
-    showToast(
-      isMac
-        ? "Скачиваю .dmg образ обновления..."
-        : "Скачиваю обновление, программа перезапустится..."
-    );
-    try {
-      await invoke("apply_app_update", { downloadUrl: updateInfo.download_url });
-      if (isMac) {
-        showToast("Образ .dmg открыт — перетащите RouterPulse в «Программы»");
-        setUpdatingApp(false);
-      }
-    } catch (e) {
-      showToast(`Ошибка обновления: ${e}`);
-      setUpdatingApp(false);
-    }
-  };
+  const handleApplyUpdate = () => openExternal("https://github.com/dmitrymx/RouterPulse/releases");
 
   useEffect(() => {
     if (autoCheckUpdate) {
@@ -451,31 +458,54 @@ export default function App() {
     }
   }, []);
 
+  useEffect(()=>{
+    const id=setInterval(()=>nowAt(Date.now()),1000);return ()=>clearInterval(id);
+  },[]);
+  const fresh=!!stats&&!sshError&&clock-lastSeen<12500;
+  const [apiTime,apiAt]=useState(0);
+  const apiFresh=!!conns&&clock-apiTime<13000;
+  const vpnUdp=useMemo(()=>!proxies||!conns||!apiFresh?null:conns.connections.filter(c=>
+    (!gameIp||c.source_ip===gameIp)&&c.network.toLowerCase()==="udp"&&route(c,proxies)==="VPN"),[proxies,conns,gameIp,apiFresh]);
+  const session=useSession(cfg,gameIp,vpnUdp?.length??null,tab==="settings");
+  const recording=!!session.started;
+  useEffect(()=>{
+    if(!vpnUdp)return;
+    const added=vpnUdp.filter(c=>!previous.current.has(c.id));
+    previous.current=new Set(vpnUdp.map(c=>c.id));
+    if(!watch||!gameIp||!added.length)return;
+    const lines=added.map(c=>new Date().toLocaleTimeString()+" · "+c.source_ip+" → "+(c.host||c.dst_ip)+":"+c.dst_port+" · "+c.chains.join(" ← "));
+    addEvent(old=>[...lines,...old].slice(0,40));
+    sendAlert("UDP через VPN",lines[0]);
+  },[vpnUdp,watch,gameIp]);
   const refreshProxies = async (c = cfg) => {
+    const gen=generation.current;
     try {
       const p = await invoke<ProxiesResponse>("get_proxies", { cfg: c });
+      if(gen!==generation.current)return;
       setProxies(p);
-      if (!selectedGroup && p.groups.length > 0) {
+      if (p.groups.length > 0) {
         const preferred =
           p.groups.find((g) => g.group_type === "Selector") ?? p.groups[0];
-        setSelectedGroup(preferred.name);
+        setSelectedGroup(old=>p.groups.some(g=>g.name===old)?old:preferred.name);
       }
-    } catch {
-      // ignore
-    }
+    } catch { if(gen===generation.current)setProxies(null); }
     try {
       const secs = await invoke<ForkopSectionInfo[]>("get_forkop_sections", { cfg: c });
-      setSections(secs);
+      if(gen===generation.current)setSections(secs);
     } catch {
-      // ignore
+      if(gen===generation.current)setSections([])
     }
   };
 
   const refreshAll = async (c = cfg) => {
-    if (document.hidden) return;
+    if (document.hidden || polling.current) return;
+    polling.current=true;
+    const gen=generation.current;
+    try {
     try {
       const s = await invoke<RouterStats>("fetch_router_stats", { cfg: c });
-      setSshError(null);
+      if(gen!==generation.current)return;
+      seenAt(Date.now()); setSshError(null);
       const now = Date.now();
       if (prevWan.current) {
         const dt = Math.max(0.5, (now - prevWan.current.ts) / 1000);
@@ -487,40 +517,45 @@ export default function App() {
         setTxHistory((h) => [...h.slice(1), dtx]);
       }
       prevWan.current = { rx: s.wan_rx_bytes, tx: s.wan_tx_bytes, ts: now };
-      if (knownMacs.current === null) {
-        knownMacs.current = new Set(s.devices.filter((d) => d.online && d.mac).map((d) => d.mac));
-      } else {
-        for (const d of s.devices) {
-          if (d.online && d.mac && !knownMacs.current.has(d.mac)) {
-            knownMacs.current.add(d.mac);
-            showToast(`Новое устройство в сети: ${d.hostname || d.ip}`);
-          }
-        }
-      }
-      setStats(s);
+      history.add(s);setStats(s);
     } catch (e) {
+      if(gen!==generation.current)return;
+      history.add(null);prevWan.current=null;setStats(null);setRxSpeed(0);setTxSpeed(0);
+      setRxHistory(Array(28).fill(0));setTxHistory(Array(28).fill(0));
       setSshError(String(e));
     }
 
     try {
       const cn = await invoke<ConnectionsSnapshot>("get_connections", { cfg: c });
-      setConns(cn);
-    } catch {
-      // ignore
-    }
+      if(gen===generation.current){setConns(cn);apiAt(Date.now())}
+    } catch { if(gen===generation.current)setConns(null); }
+    } finally {polling.current=false}
   };
 
   useEffect(() => {
-    if (!configured || tab === "settings") return;
-    refreshAll(cfg);
-    refreshProxies(cfg);
-    const id = setInterval(() => {
-      if (!document.hidden) refreshAll(cfg);
-    }, 3000);
-    return () => clearInterval(id);
-  }, [configured, cfg, tab]);
+    if (!configured || tab === "settings" || historyHost!==cfg.host) return;
+    const gen=generation.current;
+    const poll=async()=>{
+      if(!document.hidden){void refreshAll(cfg);return}
+      if((!recording&&(!watch||!gameIp))||polling.current)return;
+      polling.current=true;
+      try{
+        const data=await invoke<ConnectionsSnapshot>("get_connections",{cfg});
+        if(gen===generation.current){setConns(data);apiAt(Date.now())}
+      }catch{if(gen===generation.current)setConns(null)}
+      finally{polling.current=false}
+    };
+    poll();void refreshProxies(cfg);
+    const id=setInterval(poll,3000);
+    const nodes=setInterval(()=>{if(!document.hidden)void refreshProxies(cfg)},60000);
+    document.addEventListener("visibilitychange",poll);
+    return ()=>{generation.current++;clearInterval(id);clearInterval(nodes);document.removeEventListener("visibilitychange",poll)};
+  }, [configured,cfg,tab,watch,gameIp,historyHost,recording]);
 
   const handleSaveAndConnect = async () => {
+    if(!/^[a-z0-9][a-z0-9.-]*$/i.test(cfg.host)||!/^[a-z0-9_][a-z0-9_-]*$/i.test(cfg.username)||![cfg.ssh_port,cfg.clash_port].every(n=>Number.isInteger(n)&&n>0&&n<=65535)){
+      setTestRes({ssh_ok:false,clash_ok:false,router_hostname:"",clash_version:"",error:"Проверьте адрес без http://, имя пользователя и порты 1–65535."});return
+    }
     setTesting(true);
     setTestRes(null);
     try {
@@ -528,6 +563,10 @@ export default function App() {
       setTestRes(res);
       if (res.ssh_ok) {
         await invoke("save_router_config", { cfg });
+        savedCfg.current=cfg;trackHost(cfg.host);
+        editDscp.current=false;setDelays({});setStats(null);setProxies(null);setConns(null);setGaming(null);setSelectedGroup("");
+        setJitterRes(null);logPing([]);addEvent([]);previous.current.clear();seenAt(0);
+        knownMacsRef.current=null;prevWan.current=null;prevWanIpRef.current=null;
         setSshError(null);
         setConfigured(true);
         setTab("dashboard");
@@ -551,13 +590,7 @@ export default function App() {
     try {
       await invoke("set_autostart", { enable: next });
       setAutostart(next);
-      showToast(
-        next
-          ? isMac
-            ? "Автозапуск с macOS включён"
-            : "Автозапуск с Windows включён"
-          : "Автозапуск отключён"
-      );
+      showToast(next ? "Автозапуск с Windows включён" : "Автозапуск отключён");
     } catch (e) {
       showToast(`Ошибка: ${e}`);
     }
@@ -581,8 +614,8 @@ export default function App() {
         return va - vb;
       });
     }
-    return list;
-  }, [activeGroup, proxies, vpnSearch, sortByPing, delays]);
+    return list.sort((a,b)=>Number(stars.includes(b))-Number(stars.includes(a)));
+  }, [activeGroup, proxies, vpnSearch, sortByPing, delays, stars]);
 
   const handlePingGroup = async () => {
     if (!activeGroup) return;
@@ -606,6 +639,7 @@ export default function App() {
     let bestName: string | null = null;
     let bestDelay = Infinity;
     for (const name of activeGroup.all) {
+      if (/^(direct|reject|block|selector|urltest|fallback|loadbalance)$/i.test(proxies.nodes[name]?.proxy_type||""))continue;
       const d = name in delays ? delays[name] : proxies.nodes[name]?.delay;
       if (typeof d === "number" && d > 0 && d < bestDelay) {
         bestDelay = d;
@@ -620,7 +654,11 @@ export default function App() {
   };
 
   const handleSelectProxy = async (proxyName: string) => {
-    if (!activeGroup) return;
+    if (!activeGroup||switching) return;
+    if(activeGroup.now===proxyName){showToast("Этот узел уже выбран");return}
+    if(!writable){showToast("Разрешите изменения в боковом меню");return}
+    if(!window.confirm("Переключить "+activeGroup.name+" на "+proxyName+"? Активные соединения могут прерваться."))return;
+    switchBusy(true);
     try {
       await invoke("select_proxy", {
         cfg,
@@ -631,13 +669,14 @@ export default function App() {
       showToast(`Сервер: ${proxyName}`);
     } catch (e) {
       showToast(`Ошибка переключения: ${e}`);
-    }
+    } finally {switchBusy(false)}
   };
 
   const handleToggleService = async (
     service: "forkop" | "sqm" | "zapret",
     enable: boolean
   ) => {
+    if(!window.confirm((enable?"Включить ":"Выключить ")+service+"? Соединения могут прерваться."))return;
     setBusyMsg(`${enable ? "Включаю" : "Выключаю"} ${service.toUpperCase()}...`);
     try {
       await invoke("toggle_service", { cfg, service, enable });
@@ -652,6 +691,7 @@ export default function App() {
   };
 
   const handleUpdateSub = async () => {
+    if(!window.confirm("Обновить подписку Forkop? Список серверов может измениться."))return;
     setBusyMsg("Запускаю обновление подписки Forkop...");
     try {
       await invoke("update_forkop_subscription", { cfg });
@@ -677,10 +717,11 @@ export default function App() {
   };
 
   const handleRestartForkop = async () => {
-    setBusyMsg("Перезапускаю Forkop...");
+    if(!window.confirm("Перезапустить прокси? VPN временно отключится."))return;
+    setBusyMsg("Перезапускаю прокси…");
     try {
       await invoke("restart_forkop", { cfg });
-      showToast("Forkop перезапущен");
+      showToast("Команда перезапуска выполнена");
       setTimeout(() => {
         refreshAll();
         refreshProxies();
@@ -699,7 +740,7 @@ export default function App() {
       await invoke("reboot_router", { cfg });
       showToast("Роутер ушёл в перезагрузку");
     } catch (e) {
-      showToast(`Команда отправлена (${e})`);
+      showToast(`Перезагрузка не подтверждена: ${e}`);
     } finally {
       setBusyMsg(null);
     }
@@ -809,11 +850,11 @@ export default function App() {
   };
 
   const handleScanGaming = async () => {
-    setGamingBusy(true);
+    setPanel("Серверы");setGaming(null);setGamingBusy(true);
     try {
       const snap = await invoke<GamingSnapshot>("fetch_gaming_snapshot", {
         cfg,
-        filterIp: "",
+        filterIp: gameIp,geo,
       });
       setGaming(snap);
     } catch (e) {
@@ -845,11 +886,12 @@ export default function App() {
     }
   };
 
-  const handleMeasureJitter = async (target: string) => {
-    setJitterBusy(true);
+  const handleMeasureJitter = async (target: string, extended=false) => {
+    setPanel("Диагностика");
+    setJitterBusy(true);setJitterRes(null);
     try {
-      const res = await invoke<JitterResult>("measure_jitter", { cfg, target });
-      setJitterRes(res);
+      const res = await invoke<JitterResult>("measure_jitter", { cfg, target, extended });
+      setJitterRes(res);logPing(h=>[{...res,stamp:new Date().toLocaleTimeString()},...h].slice(0,30));
     } catch (e) {
       showToast(`Ошибка теста: ${e}`);
     } finally {
@@ -875,7 +917,7 @@ export default function App() {
     if (editNameVal.trim()) nextNames[ip] = editNameVal.trim();
     else delete nextNames[ip];
     const nextCfg = { ...cfg, device_names: nextNames };
-    setCfg(nextCfg);
+    savedCfg.current=nextCfg;setCfg(nextCfg);
     setEditingIp(null);
     await invoke("save_router_config", { cfg: nextCfg }).catch(() => {});
   };
@@ -919,7 +961,7 @@ export default function App() {
     ? "border-slate-300 bg-white text-slate-900 focus:border-blue-500"
     : "border-white/10 bg-[#090d16] text-white focus:border-blue-500";
   const textMain = light ? "text-slate-900" : "text-white";
-  const textMuted = light ? "text-slate-500" : "text-slate-400";
+  const textMuted = light ? "text-slate-600" : "text-slate-400";
 
   if (loadingCfg) {
     return (
@@ -933,14 +975,14 @@ export default function App() {
   if (!configured || tab === "settings") {
     return (
       <div
-        className={`flex h-screen items-center justify-center p-6 ${
+        className={`flex h-screen overflow-y-auto items-start justify-center p-5 ${
           light
             ? "bg-gradient-to-br from-slate-100 via-blue-50/40 to-emerald-50/40"
             : "bg-[radial-gradient(ellipse_at_top,_var(--tw-gradient-stops))] from-[#131d35] via-[#090d16] to-[#070a11]"
         }`}
       >
         <div
-          className={`w-full max-w-md rounded-2xl border p-6 shadow-2xl ${card}`}
+          className={`my-auto w-full max-w-lg rounded-2xl border p-6 shadow-xl ${card} ${textMain}`}
         >
           <div className="mb-5 flex items-center justify-between">
             <div className="flex items-center gap-3">
@@ -952,7 +994,7 @@ export default function App() {
                   RouterPulse
                 </h1>
                 <p className={`text-xs ${textMuted}`}>
-                  OpenWrt + Forkop Control Center
+                  Подключение к OpenWrt
                 </p>
               </div>
             </div>
@@ -966,7 +1008,7 @@ export default function App() {
               </button>
               {configured && (
                 <button
-                  onClick={() => setTab("dashboard")}
+                  onClick={() => {setCfg(savedCfg.current); setTab("dashboard")}}
                   className={`rounded-lg px-3 py-1.5 text-xs ${textMuted} hover:bg-slate-500/10`}
                 >
                   Назад
@@ -977,7 +1019,16 @@ export default function App() {
 
           <div className="space-y-3 text-sm">
             <div className="grid grid-cols-3 gap-3">
-              <div className="col-span-2">
+              <details className="col-span-3 mb-2 rounded-xl border border-blue-500/20 bg-blue-500/5 p-3 text-xs leading-5">
+            <summary className="cursor-pointer font-semibold">Первый запуск · как подключиться</summary>
+            <ol className="mt-2 list-decimal space-y-1 pl-4">
+              <li>Подключитесь к своей локальной сети. Укажите адрес OpenWrt и порт SSH.</li>
+              <li>Для нового роутера откройте PowerShell и введите <code className="select-all">ssh -p {cfg.ssh_port} {cfg.username}@{cfg.host}</code>. Сверьте отпечаток ключа с доверенным источником до подтверждения. Завершите сеанс командой exit.</li>
+              <li>Введите пароль роутера. Clash API нужен только для функций прокси. Используйте его в доверенной сети.</li>
+              <li>После сохранения профиль защищён средствами Windows. Запуск всегда в режиме наблюдения.</li>
+            </ol>
+          </details>
+          <div className="col-span-2">
                 <label className={`mb-1 block text-xs ${textMuted}`}>
                   IP роутера
                 </label>
@@ -1081,7 +1132,7 @@ export default function App() {
               className={`flex items-center justify-between rounded-xl border px-3.5 py-2.5 ${subCard}`}
             >
               <span className={`text-xs ${textMain}`}>
-                {isMac ? "Запускать вместе с macOS" : "Запускать вместе с Windows"}
+                Запускать вместе с Windows
               </span>
               <button
                 type="button"
@@ -1117,7 +1168,7 @@ export default function App() {
                   </span>
                 </div>
                 <div className="flex items-center justify-between">
-                  <span className={textMuted}>Forkop / Clash API:</span>
+                  <span className={textMuted}>Clash API:</span>
                   <span
                     className={
                       testRes.clash_ok
@@ -1181,7 +1232,7 @@ export default function App() {
               className={`flex items-center justify-between rounded-xl border px-3.5 py-2.5 ${subCard}`}
             >
               <div className="text-xs">
-                <span className={textMain}>Версия: v1.7.0</span>
+                <span className={textMain}>Версия: v2.0.0 RC1</span>
                 {updateInfo?.has_update && (
                   <span className="ml-2 rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-medium text-emerald-500">
                     Доступна v{updateInfo.latest_version}
@@ -1193,10 +1244,10 @@ export default function App() {
                   <button
                     type="button"
                     onClick={handleApplyUpdate}
-                    disabled={updatingApp}
+
                     className="rounded-lg bg-emerald-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-emerald-500 disabled:opacity-50"
                   >
-                    {updatingApp ? "Загрузка..." : "Обновить"}
+                    Релизы
                   </button>
                 )}
                 <button
@@ -1256,22 +1307,25 @@ export default function App() {
       ? "Mihomo"
       : stats?.proxy_engine === "homeproxy"
       ? "HomeProxy"
-      : "VPN";
+      : ({"passwall":"PassWall","passwall2":"PassWall 2","openclash":"OpenClash","xray":"Xray","sing-box":"sing-box"} as Record<string,string>)[stats?.proxy_engine||""]||"VPN";
+  const rulesSupported=["forkop","podkop"].includes(stats?.proxy_engine||"");
+  const engineControl=rulesSupported||["nikki","mihomo","homeproxy","sing-box"].includes(stats?.proxy_engine||"");
+  const supports=(key:string)=>stats?.features?.includes(key)??false;
 
   return (
-    <div className={`flex h-screen ${bgApp}`}>
+    <div className={`pulse flex h-screen ${light?"day":"night"} ${bgApp}`}>
       {/* Sidebar */}
-      <aside className={`flex w-56 flex-col border-r p-4 ${bgSidebar}`}>
+      <aside className={`flex w-56 shrink-0 flex-col overflow-y-auto border-r p-4 ${bgSidebar}`}>
         <div className="mb-6 flex items-center gap-2.5 px-1">
           <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-gradient-to-br from-blue-500 to-emerald-500 text-white shadow-md shadow-blue-500/20">
             <Router className="h-5 w-5" />
           </div>
           <div className="min-w-0">
             <div className={`truncate text-sm font-semibold ${textMain}`}>
-              {stats?.hostname || "RouterPulse"}
+              RouterPulse <small className="opacity-60">2.0</small>
             </div>
             <div className={`truncate text-[11px] ${textMuted}`}>
-              {stats?.wan_ip || cfg.host}
+              <button title="Скрыть или показать IP на обзоре" onClick={()=>{localStorage.setItem("lab-mask",privateIp?"0":"1");mask(!privateIp)}}>{privateIp?"Показать IP":stats?.wan_ip || cfg.host}</button>
             </div>
           </div>
         </div>
@@ -1279,8 +1333,9 @@ export default function App() {
         <nav className="flex-1 space-y-1 text-sm">
           {[
             { id: "dashboard", label: "Обзор", icon: Activity },
+            { id: "history", label:"История",icon:ChartColumn },
             { id: "gaming", label: "Гейминг", icon: Gamepad2 },
-            { id: "vpn", label: `VPN / ${engineLabel}`, icon: Globe },
+            { id: "vpn", label: engineLabel==="VPN"?"VPN":`VPN / ${engineLabel}`, icon: Globe },
             {
               id: "devices",
               label: `Устройства (${onlineCount})`,
@@ -1292,7 +1347,7 @@ export default function App() {
             const active = tab === item.id;
             return (
               <button
-                key={item.id}
+                key={item.id} aria-current={active?"page":undefined}
                 onClick={() => setTab(item.id as Tab)}
                 className={`flex w-full items-center gap-2.5 rounded-xl px-3 py-2.5 font-medium transition ${
                   active
@@ -1308,7 +1363,11 @@ export default function App() {
             );
           })}
         </nav>
-
+        {recording&&<button className="mb-1 rounded-xl bg-teal-500/10 px-2 py-2 text-xs font-medium text-teal-600" onClick={()=>{setPanel("Диагностика");setTab("gaming")}}>● Сеанс · {session.rows.length}</button>}
+        <button className={"lockbox "+(writable?"editing":"")} onClick={()=>changeLock(!writable)} aria-pressed={writable}>
+          {writable?<LockKeyholeOpen size={16}/>:<LockKeyhole size={16}/>}
+          <span>{writable?"Управление · "+Math.ceil((unlockedUntil-clock)/60000)+" мин":"Наблюдение"}<small>{writable?"Заблокировать":"Разрешить изменения"}</small></span>
+        </button>
         <div
           className={`space-y-1 border-t pt-3 ${
             light ? "border-slate-200" : "border-white/[0.06]"
@@ -1317,14 +1376,11 @@ export default function App() {
           {updateInfo?.has_update && (
             <button
               onClick={handleApplyUpdate}
-              disabled={updatingApp}
+
               className="mb-1.5 flex w-full items-center justify-center gap-1.5 rounded-xl bg-emerald-600 px-3 py-2 text-xs font-medium text-white shadow hover:bg-emerald-500 disabled:opacity-50"
             >
               <Download className="h-3.5 w-3.5" />
-              {updatingApp
-                ? "Обновляю..."
-                : `Обновить до v${updateInfo.latest_version}`}
-            </button>
+              Релизы на GitHub</button>
           )}
           <button
             onClick={toggleTheme}
@@ -1340,7 +1396,7 @@ export default function App() {
             <Settings className="h-4 w-4" /> Настройки
           </button>
           <button
-            onClick={() => setConfirmReboot(true)}
+            disabled={!writable||!fresh} onClick={() => setConfirmReboot(true)}
             className="flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-xs text-rose-500 hover:bg-rose-500/10"
           >
             <Power className="h-4 w-4" /> Перезагрузить
@@ -1360,7 +1416,7 @@ export default function App() {
 
       {/* Main Content */}
       <main
-        className={`relative flex-1 overflow-y-auto p-6 ${
+        className={`relative min-w-0 flex-1 overflow-y-auto p-6 ${
           light
             ? "bg-[#f3f5f9]"
             : "bg-[radial-gradient(ellipse_at_top_right,_var(--tw-gradient-stops))] from-[#111a2e]/50 via-[#090d16] to-[#090d16]"
@@ -1373,7 +1429,7 @@ export default function App() {
               onClick={() => setTab("settings")}
               className="rounded-lg bg-rose-500/20 px-2.5 py-1 font-medium hover:bg-rose-500/30"
             >
-              Проверить пароль
+              Настройки связи
             </button>
           </div>
         )}
@@ -1385,6 +1441,7 @@ export default function App() {
           </div>
         )}
 
+        {tab==="history"&&<History history={history} card={card} muted={textMuted} now={clock} stats={fresh?stats:null} engine={engineLabel} api={apiFresh}/>}
         {/* DASHBOARD TAB */}
         {tab === "dashboard" && (
           <div className="space-y-5">
@@ -1392,18 +1449,17 @@ export default function App() {
               <div>
                 <div className="flex items-center gap-2.5">
                   <h2 className={`text-xl font-semibold tracking-tight ${textMain}`}>
-                    Состояние роутера
+                    {stats?.hostname||"Роутер"}
                   </h2>
-                  <span className="inline-flex items-center gap-1.5 rounded-full bg-emerald-500/10 px-2.5 py-0.5 text-[11px] font-medium text-emerald-500 ring-1 ring-emerald-500/20">
-                    <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-emerald-500" />
-                    Live
+                  <span className={"rounded-full px-2.5 py-1 text-xs "+(fresh?"bg-emerald-500/15 text-emerald-600":"bg-amber-500/10 text-amber-600")}>
+                    {fresh?"● Онлайн":sshError?"Нет связи":lastSeen?"Данные устарели":"Подключение…"}
                   </span>
                 </div>
                 <div
                   className={`mt-0.5 flex flex-wrap items-center gap-3 text-xs ${textMuted}`}
                 >
                   <span>WAN: {stats?.wan_iface || "—"}</span>
-                  {stats?.wan_ip && <span>IP: {stats.wan_ip}</span>}
+                  {!privateIp && stats?.wan_ip && <span>IP: {stats.wan_ip}</span>}
                   <span>
                     Аптайм: {stats ? fmtUptime(stats.uptime_secs) : "—"}
                   </span>
@@ -1428,6 +1484,13 @@ export default function App() {
               )}
             </div>
 
+            <button onClick={()=>setTab("history")} className="summary-bar">
+              <span><b>Состояние сети</b><small>{lastSeen?"Последний ответ · "+new Date(lastSeen).toLocaleTimeString():"Ожидание данных"}</small></span>
+              <span><b>{fresh?(stats?.wan_ip?"IP получен":"Нет IPv4"):"—"}</b><small>Внешний интерфейс</small></span>
+              <span><b>{apiFresh?"Доступен":"Нет данных"}</b><small>Clash API</small></span>
+              <span><b>{vpnUdp?.length??"—"}</b><small>{gameIp?"VPN · UDP устройства":"UDP через VPN"}</small></span>
+              <ArrowUpRight size={18}/>
+            </button>
             {/* Speed Area Charts */}
             <div className="grid grid-cols-2 gap-4">
               <div className={`rounded-2xl border p-4 ${card}`}>
@@ -1436,7 +1499,7 @@ export default function App() {
                     <ArrowDown className="h-4 w-4 text-emerald-500" /> Входящая
                   </span>
                   <span className="text-lg font-semibold text-emerald-500">
-                    {fmtSpeed(rxSpeed)}
+                    {fresh?fmtSpeed(rxSpeed):"—"}
                   </span>
                 </div>
                 <SmoothAreaChart data={rxHistory} color="#10b981" id="rxGrad" />
@@ -1451,7 +1514,7 @@ export default function App() {
                     <ArrowUp className="h-4 w-4 text-blue-500" /> Исходящая
                   </span>
                   <span className="text-lg font-semibold text-blue-500">
-                    {fmtSpeed(txSpeed)}
+                    {fresh?fmtSpeed(txSpeed):"—"}
                   </span>
                 </div>
                 <SmoothAreaChart data={txHistory} color="#3b82f6" id="txGrad" />
@@ -1465,7 +1528,7 @@ export default function App() {
             <div className="grid grid-cols-3 gap-4">
               <div className={`rounded-2xl border p-4 ${card}`}>
                 <div className={`flex items-center gap-2 text-xs ${textMuted}`}>
-                  <Cpu className="h-4 w-4 text-indigo-500" /> Нагрузка CPU (1м)
+                  <Cpu className="h-4 w-4 text-indigo-500" /> <span title="Средняя системная нагрузка за минуту. Шкала до числа ядер, не процент CPU">Нагрузка · 1 мин {stats?.cpu_count ? " / "+stats.cpu_count+" яд." : ""}</span>
                 </div>
                 <div className={`mt-2 text-2xl font-semibold ${textMain}`}>
                   {stats ? stats.load_1m.toFixed(2) : "—"}
@@ -1478,7 +1541,7 @@ export default function App() {
                   <div
                     className="h-full rounded-full bg-indigo-500 transition-all"
                     style={{
-                      width: `${Math.min(100, (stats?.load_1m ?? 0) * 50)}%`,
+                      width: `${Math.min(100, stats?.cpu_count ? stats.load_1m * 100 / stats.cpu_count : 0)}%`,
                     }}
                   />
                 </div>
@@ -1496,12 +1559,12 @@ export default function App() {
                         : textMuted
                     }`}
                   >
-                    Flash {stats?.flash_used_pct ?? 0}%
+                    Flash {fresh?stats?.flash_used_pct+"%":"—"}
                   </span>
                 </div>
                 <div className="mt-2 flex items-baseline gap-2">
                   <span className={`text-2xl font-semibold ${textMain}`}>
-                    {memUsedPct}%
+                    {fresh?memUsedPct+"%":"—"}
                   </span>
                   <span className={`text-xs ${textMuted}`}>
                     {stats
@@ -1518,7 +1581,7 @@ export default function App() {
                 >
                   <div
                     className="h-full rounded-full bg-cyan-500 transition-all"
-                    style={{ width: `${memUsedPct}%` }}
+                    style={{ width: `${fresh?memUsedPct+"%":"—"}` }}
                   />
                 </div>
               </div>
@@ -1528,10 +1591,10 @@ export default function App() {
                   <Wifi className="h-4 w-4 text-emerald-500" /> Соединения VPN
                 </div>
                 <div className={`mt-2 text-2xl font-semibold ${textMain}`}>
-                  {conns?.connections.length ?? 0}
+                  {apiFresh&&conns&&proxies?conns.connections.filter(c=>route(c,proxies)==="VPN").length:"—"}
                 </div>
                 <div className={`mt-1.5 text-[11px] ${textMuted}`}>
-                  Онлайн устройств: {onlineCount}
+                  Онлайн устройств: {fresh?onlineCount:"—"}
                 </div>
               </div>
             </div>
@@ -1544,15 +1607,17 @@ export default function App() {
               <div className="grid grid-cols-3 gap-3">
                 {(
                   [
-                    { key: "forkop", label: `${engineLabel} (VPN)` },
+                    { key: "forkop", label: engineLabel==="VPN"?"VPN":`${engineLabel} (VPN)` },
                     { key: "sqm", label: "SQM QoS" },
                     { key: "zapret", label: "Zapret DPI" },
                   ] as const
                 ).map((svc) => {
                   const on = stats?.services[svc.key] ?? false;
+                  const available=svc.key==="forkop"?engineControl:supports(svc.key);
                   return (
                     <button
-                      key={svc.key}
+                      key={svc.key} disabled={!fresh||!!busyMsg||!writable||(svc.key==="forkop"?!engineControl:!supports(svc.key))}
+                      title={!writable?"Включите управление в боковом меню":svc.label}
                       onClick={() => handleToggleService(svc.key, !on)}
                       className={`flex items-center justify-between rounded-xl border px-3.5 py-3 text-left transition ${
                         on
@@ -1563,10 +1628,10 @@ export default function App() {
                       }`}
                     >
                       <span className="text-xs font-semibold">
-                        {svc.label}
+                        {svc.label}{!available&&<small className="block">Не обнаружено</small>}
                       </span>
                       <span
-                        className={`relative h-5 w-9 rounded-full transition ${
+                        hidden={!available} className={`relative h-5 w-9 rounded-full transition ${
                           on ? "bg-emerald-500" : "bg-slate-400/50"
                         }`}
                       >
@@ -1697,10 +1762,10 @@ export default function App() {
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div>
                 <h2 className={`text-xl font-semibold ${textMain}`}>
-                  Монитор катки и потерь
+                  Игровые соединения
                 </h2>
                 <p className={`text-xs ${textMuted}`}>
-                  Автопоиск игровых UDP-серверов (CoD, Warzone, WARDOGS, CS2, Valorant), тест потерь и топ трафика
+                  {gameIp || "Все устройства"} · {vpnUdp?"UDP через VPN: "+vpnUdp.length:"VPN без данных"}
                 </p>
               </div>
               <div className="flex items-center gap-2">
@@ -1712,18 +1777,108 @@ export default function App() {
                   <RefreshCw
                     className={`h-3.5 w-3.5 ${gamingBusy ? "animate-spin" : ""}`}
                   />
-                  {gamingBusy ? "Сканирую..." : "Сканировать катку"}
+                  {gamingBusy ? "Сканирую..." : "Поиск игр"}
                 </button>
                 <button
                   onClick={() => handleMeasureJitter("1.1.1.1")}
-                  disabled={jitterBusy}
+                  disabled={jitterBusy||recording}
                   className={`rounded-xl border px-3 py-2 text-xs font-medium ${card} hover:border-emerald-500/40 disabled:opacity-50`}
                 >
-                  {jitterBusy ? "Тест..." : "Тест провайдера (1.1.1.1)"}
+                  {jitterBusy ? "Тест..." : "Ping 1.1.1.1"}
                 </button>
               </div>
             </div>
 
+            <nav aria-label="Гейминг" className={"lab-tabs "+(light?"lab-light":"")}>
+              {["Маршруты","Диагностика","Серверы","Настройка сети"].map(label=>
+                <button key={label} aria-pressed={panel===label} onClick={()=>setPanel(label)}>{label}</button>)}
+            </nav>
+            {panel==="Маршруты"&&<>
+            <Monitor cfg={cfg} stats={stats} conns={apiFresh?conns:null} proxies={proxies} ip={gameIp} select={ip=>{
+              localStorage.setItem("lab-device",ip);setGameIp(ip);previous.current.clear();addEvent([]);setGaming(null);watchVpn(false)
+            }} card={card} muted={textMuted} light={light} ping={handleMeasureJitter} busy={jitterBusy||recording}/>
+            <div className={`rounded-2xl border p-4 text-xs ${card}`}>
+              <label className="flex items-center gap-2 font-medium"><input type="checkbox" disabled={!gameIp} checked={watch&&!!gameIp} onChange={()=>{previous.current.clear();watchVpn(!watch)}}/>Записывать новые UDP-соединения через VPN {gameIp?"· "+gameIp:"· выберите устройство"}</label>
+              <p className={"mt-2 "+textMuted}>До 40 событий за сеанс, включая свёрнутое окно. В настройках опрос приостановлен. Между опросами возможны пропуски.</p>
+              {events.length>0&&<details className="mt-2"><summary className="cursor-pointer">Журнал · {events.length}</summary>{events.map((line,i)=><div className="break-all py-1" key={i}>{line}</div>)}</details>}
+            </div>
+            </>}
+            {panel==="Диагностика"&&<>
+              <Session session={session} ip={gameIp} card={card} muted={textMuted} busy={jitterBusy}/>
+              <div className={`rounded-2xl border p-4 ${card}`}>
+                <h3 className="text-sm font-semibold">Стабильность соединения</h3>
+                <p className={"my-2 text-xs leading-5 "+textMuted}>Проверка с роутера до 1.1.1.1 помогает заметить скачки задержки. Потери в игре смотрите в её сетевой статистике. ICMP может идти другим маршрутом.</p>
+                <button disabled={jitterBusy||recording} className="rounded-xl bg-blue-600 px-4 py-2 text-xs font-medium text-white disabled:opacity-50" onClick={()=>handleMeasureJitter("1.1.1.1",true)}>Длинный тест · 30 запросов</button>
+              </div>
+            {jitterBusy&&<p className="text-sm">Проверяю доступность с роутера…</p>}
+            {pings.length>0&&<details className={`rounded-xl border p-3 text-xs ${card}`}><summary className="cursor-pointer">История ICMP · {pings.length}</summary>
+              {pings.map((r,i)=><div key={i} className="mt-2">{r.stamp} · {r.target} · {r.received}/{r.sent} ответов · {r.received?r.avg_ms.toFixed(1)+" мс · джиттер "+r.jitter_ms.toFixed(1)+" мс":"нет ответа"}</div>)}</details>}
+            {/* Packet Loss & Jitter Result */}
+            {jitterRes && (
+              <div className={`rounded-2xl border p-4 ${card}`}>
+                <div className="mb-3 flex items-center justify-between">
+                  <span className={`text-xs font-medium ${textMain}`}>
+                    Тест стабильности до {jitterRes.target} ({jitterRes.received}/{jitterRes.sent} пакетов)
+                  </span>
+                  <span
+                    className={`rounded-full px-2.5 py-0.5 text-[11px] font-medium ${
+                      jitterRes.received === 0
+                        ? "bg-slate-500/15 text-slate-400"
+                        : jitterRes.loss_pct === 0
+                        ? "bg-emerald-500/15 text-emerald-500"
+                        : jitterRes.loss_pct <= 5
+                        ? "bg-amber-500/15 text-amber-500"
+                        : "bg-rose-500/15 text-rose-500"
+                    }`}
+                  >
+                    {jitterRes.received === 0
+                      ? "Нет ответов ICMP · причина неизвестна"
+                      : jitterRes.loss_pct === 0
+                      ? "В выборке нет потерь"
+                      : jitterRes.loss_pct <= 5
+                      ? "Есть небольшие потери"
+                      : "Есть потери ICMP"}
+                  </span>
+                </div>
+                <div className="grid grid-cols-4 gap-3 text-center">
+                  <div className={`rounded-xl border p-3 ${subCard}`}>
+                    <div className={`text-[11px] ${textMuted}`}>Потери</div>
+                    <div
+                      className={`mt-1 text-lg font-semibold ${
+                        jitterRes.loss_pct === 0
+                          ? "text-emerald-500"
+                          : "text-rose-500"
+                      }`}
+                    >
+                      {jitterRes.loss_pct.toFixed(1)}%
+                    </div>
+                  </div>
+                  <div className={`rounded-xl border p-3 ${subCard}`}>
+                    <div className={`text-[11px] ${textMuted}`}>Средний пинг</div>
+                    <div className={`mt-1 text-lg font-semibold ${textMain}`}>
+                      {jitterRes.received?jitterRes.avg_ms.toFixed(1)+" мс":"—"}
+                    </div>
+                  </div>
+                  <div className={`rounded-xl border p-3 ${subCard}`}>
+                    <div className={`text-[11px] ${textMuted}`}>Джиттер</div>
+                    <div className="mt-1 text-lg font-semibold text-blue-500">
+                      {jitterRes.received>1?jitterRes.jitter_ms.toFixed(1)+" мс":"—"}
+                    </div>
+                  </div>
+                  <div className={`rounded-xl border p-3 ${subCard}`}>
+                    <div className={`text-[11px] ${textMuted}`}>Мин / Макс</div>
+                    <div className={`mt-1 text-sm font-semibold ${textMain}`}>
+                      {jitterRes.received?jitterRes.min_ms.toFixed(0)+" / "+jitterRes.max_ms.toFixed(0)+" мс":"—"}
+                    </div>
+                  </div>
+                </div>
+              </div>
+            )}
+
+              {jitterRes&&jitterRes.samples?.length>0&&<div className={`rounded-2xl border p-4 text-xs ${card}`}>Задержка по ответам · мс
+              <div className="mt-3 flex h-20 items-end gap-1">{jitterRes.samples.map((ms,i)=><div key={i} title={(i+1)+" · "+ms+" мс"} style={{height:Math.max(3,ms/Math.max(1,jitterRes.max_ms)*100)+"%"}} className={"flex-1 rounded-t "+(ms>jitterRes.avg_ms*1.5?"bg-amber-500":"bg-sky-500")}/>)}</div></div>}
+            </>}
+            {panel==="Настройка сети"&&<>
             {/* Game QoS: SQM Mode + Custom DSCP Priority */}
             <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
               <div className={`flex items-center justify-between rounded-2xl border p-4 ${card}`}>
@@ -1739,7 +1894,7 @@ export default function App() {
                 </div>
                 <button
                   onClick={() => handleToggleService("sqm", !stats?.services.sqm)}
-                  disabled={!stats || !!busyMsg}
+                  disabled={!fresh || !writable || !!busyMsg}
                   className={`shrink-0 rounded-xl px-3.5 py-2 text-xs font-semibold transition-all disabled:opacity-50 ${
                     stats?.services.sqm
                       ? "bg-emerald-500/15 text-emerald-400 border border-emerald-500/30 hover:bg-emerald-500/25"
@@ -1757,7 +1912,7 @@ export default function App() {
                       DSCP-приоритет игр (EF → CAKE Voice)
                     </div>
                     <div className={`mt-0.5 text-[11px] ${textMuted}`}>
-                      Нативное правило OpenWrt fw4 (egress UDP) — обгоняет домашний трафик
+                      Метка EF для исходящего UDP. Эффект зависит от настройки очередей.
                     </div>
                   </div>
                   <button
@@ -1780,7 +1935,7 @@ export default function App() {
                         setBusyMsg(null);
                       }
                     }}
-                    disabled={!stats || !!busyMsg}
+                    disabled={!fresh || !writable || !!busyMsg}
                     className={`shrink-0 rounded-xl px-3.5 py-2 text-xs font-semibold transition-all disabled:opacity-50 ${
                       stats?.services.game_dscp
                         ? "bg-blue-600 text-white shadow-md shadow-blue-600/20 hover:bg-blue-500"
@@ -1794,7 +1949,7 @@ export default function App() {
                   <input
                     type="text"
                     value={dscpPort}
-                    onChange={(e) => setDscpPort(e.target.value)}
+                    onChange={(e) => {editDscp.current=true;setDscpPort(e.target.value)}}
                     placeholder="UDP порт (напр. 3074)"
                     className={`rounded-lg border px-2.5 py-1.5 text-xs outline-none ${inputCls}`}
                   />
@@ -1802,8 +1957,8 @@ export default function App() {
                     type="text"
                     list="rp-device-ips"
                     value={dscpIp}
-                    onChange={(e) => setDscpIp(e.target.value)}
-                    placeholder="IP ПК (опц., напр. 192.168.1.105)"
+                    onChange={(e) => {editDscp.current=true;setDscpIp(e.target.value)}}
+                    placeholder="IPv4 игрового устройства"
                     className={`rounded-lg border px-2.5 py-1.5 text-xs outline-none ${inputCls}`}
                   />
                   <datalist id="rp-device-ips">
@@ -1823,14 +1978,14 @@ export default function App() {
                 <div className="flex items-center justify-between gap-2">
                   <div>
                     <div className={`text-sm font-semibold ${textMain}`}>
-                      NAT Type: Open (UDP 3074)
+                      Проброс UDP 3074
                     </div>
                     <div className={`mt-0.5 text-[11px] ${textMuted}`}>
                       {natStatus === null
                         ? "Проверка проброса порта Warzone / CoD на ваш ПК"
                         : natStatus.startsWith("OPEN:")
-                        ? `Открыт → ${natStatus.split(":")[1] || "LAN"}`
-                        : "Проброс UDP 3074 не найден (возможен Moderate/Strict NAT)"}
+                        ? `Найдено правило → ${natStatus.split(":")[1] || "LAN"}`
+                        : "Правило для UDP 3074 не найдено. Тип NAT не проверен."}
                     </div>
                   </div>
                   <div className="flex items-center gap-1.5">
@@ -1840,7 +1995,7 @@ export default function App() {
                         try {
                           const res = await invoke<string>("check_nat_3074", { cfg });
                           setNatStatus(res);
-                          showToast(res.startsWith("OPEN:") ? "NAT 3074 открыт!" : "Проброс 3074 не найден");
+                          showToast(res.startsWith("OPEN:") ? "Найдено правило UDP 3074. Тип NAT не проверен." : "Проброс 3074 не найден");
                         } catch (e) {
                           showToast(`Ошибка: ${e}`);
                         } finally {
@@ -1855,7 +2010,9 @@ export default function App() {
                     {natStatus === "CLOSED" && (
                       <button
                         onClick={async () => {
-                          const ip = dscpIp || "192.168.1.105";
+                          const ip = dscpIp.trim();
+                          if(!stats?.devices.some(d=>d.ip===ip&&d.online)){showToast("Выберите активное устройство в поле IPv4 выше");return}
+                          if(!window.confirm("Пробросить входящий UDP 3074 из интернета на "+ip+"? Это изменит правила межсетевого экрана."))return;
                           setBusyMsg(`Открываю UDP 3074 → ${ip}...`);
                           try {
                             const msg = await invoke<string>("set_nat_3074", {
@@ -1871,10 +2028,10 @@ export default function App() {
                             setBusyMsg(null);
                           }
                         }}
-                        disabled={!!busyMsg}
+                        disabled={!!busyMsg||!writable||!fresh}
                         className="rounded-lg bg-emerald-600 px-2.5 py-1.5 text-xs font-medium text-white hover:bg-emerald-500 disabled:opacity-50"
                       >
-                        Открыть 3074
+                        Пробросить 3074
                       </button>
                     )}
                   </div>
@@ -1917,68 +2074,10 @@ export default function App() {
               </div>
             </div>
 
-            {/* Packet Loss & Jitter Result */}
-            {jitterRes && (
-              <div className={`rounded-2xl border p-4 ${card}`}>
-                <div className="mb-3 flex items-center justify-between">
-                  <span className={`text-xs font-medium ${textMain}`}>
-                    Тест стабильности до {jitterRes.target} ({jitterRes.received}/{jitterRes.sent} пакетов)
-                  </span>
-                  <span
-                    className={`rounded-full px-2.5 py-0.5 text-[11px] font-medium ${
-                      jitterRes.received === 0
-                        ? "bg-slate-500/15 text-slate-400"
-                        : jitterRes.loss_pct === 0
-                        ? "bg-emerald-500/15 text-emerald-500"
-                        : jitterRes.loss_pct <= 5
-                        ? "bg-amber-500/15 text-amber-500"
-                        : "bg-rose-500/15 text-rose-500"
-                    }`}
-                  >
-                    {jitterRes.received === 0
-                      ? "ICMP закрыт сервером (норма для игр)"
-                      : jitterRes.loss_pct === 0
-                      ? "Линия идеальная"
-                      : jitterRes.loss_pct <= 5
-                      ? "Есть небольшие потери"
-                      : "Высокие потери пакетов!"}
-                  </span>
-                </div>
-                <div className="grid grid-cols-4 gap-3 text-center">
-                  <div className={`rounded-xl border p-3 ${subCard}`}>
-                    <div className={`text-[11px] ${textMuted}`}>Потери</div>
-                    <div
-                      className={`mt-1 text-lg font-semibold ${
-                        jitterRes.loss_pct === 0
-                          ? "text-emerald-500"
-                          : "text-rose-500"
-                      }`}
-                    >
-                      {jitterRes.loss_pct.toFixed(1)}%
-                    </div>
-                  </div>
-                  <div className={`rounded-xl border p-3 ${subCard}`}>
-                    <div className={`text-[11px] ${textMuted}`}>Средний пинг</div>
-                    <div className={`mt-1 text-lg font-semibold ${textMain}`}>
-                      {jitterRes.avg_ms.toFixed(1)} мс
-                    </div>
-                  </div>
-                  <div className={`rounded-xl border p-3 ${subCard}`}>
-                    <div className={`text-[11px] ${textMuted}`}>Джиттер</div>
-                    <div className="mt-1 text-lg font-semibold text-blue-500">
-                      ±{jitterRes.jitter_ms.toFixed(1)} мс
-                    </div>
-                  </div>
-                  <div className={`rounded-xl border p-3 ${subCard}`}>
-                    <div className={`text-[11px] ${textMuted}`}>Мин / Макс</div>
-                    <div className={`mt-1 text-sm font-semibold ${textMain}`}>
-                      {jitterRes.min_ms.toFixed(0)} / {jitterRes.max_ms.toFixed(0)} мс
-                    </div>
-                  </div>
-                </div>
-              </div>
-            )}
-
+            </>}
+            {panel==="Серверы"&&<>
+              <label className={`flex items-center gap-2 rounded-xl border p-3 text-xs ${card}`}><input type="checkbox" checked={geo} onChange={()=>setGeo(!geo)}/>При следующем поиске запрашивать город и оператора через ipinfo.io (передаётся IP сервера)</label>
+              <p className={"text-xs "+textMuted}>Название игры определяется приблизительно по портам и оператору. Полный список TCP и UDP доступен в разделе «Маршруты».</p>
             <div className="grid grid-cols-12 gap-4">
               {/* Active Game UDP Servers */}
               <div className={`col-span-7 rounded-2xl border p-4 ${card}`}>
@@ -2035,7 +2134,7 @@ export default function App() {
                         </div>
                         <button
                           onClick={() => handleMeasureJitter(f.dst_ip)}
-                          disabled={jitterBusy}
+                          disabled={jitterBusy||recording}
                           className="shrink-0 rounded-xl border border-blue-500/30 bg-blue-500/10 px-3 py-2 text-xs font-medium text-blue-500 hover:bg-blue-500/20 disabled:opacity-50"
                         >
                           Тест потерь
@@ -2047,8 +2146,8 @@ export default function App() {
                 ) : (
                   <div className={`py-10 text-center text-xs ${textMuted}`}>
                     {gaming
-                      ? "Активных игр сейчас не найдено (нажми «Сканировать катку» во время матча)."
-                      : "Нажми «Сканировать катку» во время игры — здесь появятся сервер, город и дата-центр."}
+                      ? "Активных игр сейчас не найдено (нажми «Поиск игр» во время матча)."
+                      : "Запустите поиск во время игры."}
                   </div>
                 );
                 })()}
@@ -2058,7 +2157,7 @@ export default function App() {
               <div className={`col-span-5 rounded-2xl border p-4 ${card}`}>
                 <h3 className={`mb-3 flex items-center gap-2 text-sm font-medium ${textMain}`}>
                   <Activity className="h-4 w-4 text-amber-500" />
-                  Кто жрёт интернет (Топ сети)
+                  Трафик устройств
                 </h3>
                 {gaming?.top_talkers.length ? (
                   <div className="space-y-2.5">
@@ -2097,24 +2196,28 @@ export default function App() {
                   </div>
                 ) : (
                   <div className={`py-10 text-center text-xs ${textMuted}`}>
-                    Нажми «Сканировать катку», чтобы увидеть нагрузку по устройствам.
+                    Нажми «Поиск игр», чтобы увидеть нагрузку по устройствам.
                   </div>
                 )}
               </div>
             </div>
+            </>}
           </div>
         )}
 
         {/* VPN / FORKOP TAB */}
         {tab === "vpn" && (
           <div className="space-y-4">
+            <button onClick={()=>{setPanel("Маршруты");setTab("gaming")}} className={`w-full rounded-xl border p-3 text-left text-sm ${card}`}>
+              {gameIp||"Все устройства"} · {vpnUdp?"UDP через VPN: "+vpnUdp.length:"Нет данных VPN"} · Открыть маршруты →
+            </button>
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div>
                 <h2 className={`text-xl font-semibold ${textMain}`}>
                   {engineLabel} / Серверы VPN
                 </h2>
                 <p className={`text-xs ${textMuted}`}>
-                  Параллельный пинг и мгновенное переключение через Clash API
+                  ★ закрепляет узел в начале списка. Переключение с подтверждением.
                 </p>
               </div>
               <div className="flex flex-wrap items-center gap-2">
@@ -2133,10 +2236,10 @@ export default function App() {
                   disabled={!activeGroup}
                   className="flex items-center gap-1.5 rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-xs font-medium text-emerald-500 hover:bg-emerald-500/20 disabled:opacity-50"
                 >
-                  <Sparkles className="h-3.5 w-3.5" /> Самый быстрый
+                  <Sparkles className="h-3.5 w-3.5" /> Мин. задержка
                 </button>
                 <button
-                  onClick={handleUpdateSub}
+                  hidden={!rulesSupported} disabled={!writable} onClick={handleUpdateSub}
                   className={`flex items-center gap-1.5 rounded-xl border px-3 py-2 text-xs ${card} hover:brightness-95`}
                 >
                   <RefreshCw className="h-3.5 w-3.5" /> Подписка
@@ -2148,7 +2251,7 @@ export default function App() {
                   <FileText className="h-3.5 w-3.5" /> Логи
                 </button>
                 <button
-                  onClick={handleRestartForkop}
+                  hidden={!engineControl} disabled={!writable} onClick={handleRestartForkop}
                   className={`rounded-xl border px-3 py-2 text-xs ${card} hover:brightness-95`}
                 >
                   Рестарт
@@ -2199,7 +2302,7 @@ export default function App() {
                 </div>
 
                 {/* Group explanation + quick rule add */}
-                {(() => {
+                {rulesSupported&&(() => {
                   const secId = selectedGroup.replace(/-out$/, "");
                   const secInfo = sections.find((s) => s.id === secId);
                   return (
@@ -2288,10 +2391,14 @@ export default function App() {
                       const d =
                         name in delays ? delays[name] : node?.delay ?? undefined;
                       return (
-                        <button
-                          key={name}
+                        <div className="relative min-w-0" key={name}>
+                        <button aria-pressed={stars.includes(name)} title="Закрепить сервер в начале списка" aria-label={"Избранное · "+name}
+                          className={"absolute left-1 top-1/2 z-10 -translate-y-1/2 px-2 py-2 text-lg "+(stars.includes(name)?"text-amber-500":"text-slate-400")}
+                          onClick={()=>{const next=stars.includes(name)?stars.filter(x=>x!==name):[name,...stars];setStars(next);localStorage.setItem("rp-stars",JSON.stringify(next))}}>
+                          {stars.includes(name)?"★":"☆"}</button>
+                        <button disabled={switching||isSelected} title={name}
                           onClick={() => handleSelectProxy(name)}
-                          className={`flex items-center justify-between rounded-xl border p-3 text-left transition ${
+                          className={`flex w-full items-center justify-between rounded-xl border py-3 pl-10 pr-3 text-left transition ${
                             isSelected
                               ? "border-emerald-500/50 bg-emerald-500/10"
                               : `${card} hover:border-blue-500/40`
@@ -2324,9 +2431,10 @@ export default function App() {
                               ? "timeout"
                               : `${d} ms`}
                           </span>
-                        </button>
+                        </button></div>
                       );
                     })}
+                    {!visibleNodes.length&&<p className={"text-sm "+textMuted}>Серверы не найдены</p>}
                   </div>
                 )}
               </>
@@ -2334,8 +2442,7 @@ export default function App() {
               <div
                 className={`rounded-2xl border p-8 text-center text-sm ${card} ${textMuted}`}
               >
-                Clash API (:{cfg.clash_port}) не отвечает. Проверь, запущен ли
-                Forkop.
+                Clash API (:{cfg.clash_port}) не отвечает. Проверьте порт и секрет. Серверы и маршруты доступны только через совместимый API. Остальные функции OpenWrt работают отдельно.
               </div>
             )}
           </div>
@@ -2535,6 +2642,7 @@ export default function App() {
                         className={`mt-1 flex items-center justify-between text-[11px] ${textMuted}`}
                       >
                         <span>{dev.ip}</span>
+                        <button className="font-medium text-blue-500" onClick={e=>{e.stopPropagation();setGameIp(dev.ip);setPanel("Маршруты");watchVpn(false);setGaming(null);addEvent([]);previous.current.clear();setTab("gaming")}}>Маршруты ↗</button>
                         <span>
                           {devDl > 0 ? `↓ ${fmtBytes(devDl)}` : dev.mac}
                         </span>
@@ -2598,10 +2706,10 @@ export default function App() {
                     ? connsByIp[selectedDeviceIp] ?? []
                     : conns?.connections ?? []
                   )
-                    .filter((c) => !onlyVpnConns || isVpnConn(c))
+                    .filter((c) => !onlyVpnConns || (route(c, proxies) === "VPN"))
                     .slice(0, 80)
                     .map((c) => {
-                      const inVpn = isVpnConn(c);
+                      const inVpn = (route(c, proxies) === "VPN");
                       const gameLeak = inVpn && isGameHost(c.host);
                       const directSec =
                         sections.find((s) => s.id === "cod_gearup_ip")?.id ||
@@ -2619,7 +2727,7 @@ export default function App() {
                           <div className="flex items-center gap-1.5">
                             {gameLeak && (
                               <span className="shrink-0 rounded bg-amber-500/20 px-1.5 py-0.5 text-[10px] font-medium text-amber-500">
-                                🎮 Игра в VPN
+                                Возможно, игра через VPN
                               </span>
                             )}
                             {c.service && (
@@ -2676,7 +2784,7 @@ export default function App() {
                     : conns?.connections ?? []
                   ).length === 0 && (
                     <p className={`py-10 text-center text-xs ${textMuted}`}>
-                      Нет активных соединений через Forkop
+                      Нет соединений по выбранным условиям
                     </p>
                   )}
                 </div>
@@ -2694,7 +2802,7 @@ export default function App() {
                   Инструменты и диагностика
                 </h2>
                 <p className={`text-xs ${textMuted}`}>
-                  Быстрые проверки сети, Forkop, DNS и управление роутером
+                  Диагностика, резервная копия и управление OpenWrt
                 </p>
               </div>
               <button
@@ -3103,24 +3211,21 @@ export default function App() {
                     disabled={!!busyMsg}
                     className={`rounded-xl border px-3 py-2 text-xs font-medium ${subCard} ${textMain} hover:border-emerald-500/40 disabled:opacity-50`}
                   >
-                    Wi-Fi QR для гостей
+                    QR Wi-Fi · локально
                   </button>
                 </div>
+                {!!wifiList?.length&&<button className="mt-3 text-xs text-blue-500" onClick={()=>setWifiList(null)}>Скрыть QR · автоматически через минуту</button>}
                 {wifiList && wifiList.length > 0 && (
                   <div className="mt-3 flex flex-wrap gap-3">
                     {wifiList.map(([ssid, key]) => {
-                      const qrData = encodeURIComponent(`WIFI:T:WPA;S:${ssid};P:${key};;`);
+
                       return (
                         <div key={ssid} className={`flex items-center gap-3 rounded-xl border p-2.5 ${subCard}`}>
-                          <img
-                            src={`https://api.qrserver.com/v1/create-qr-code/?size=88x88&data=${qrData}`}
-                            alt={`QR ${ssid}`}
-                            className="h-20 w-20 rounded-lg bg-white p-1"
-                          />
+                          <GuestCode ssid={ssid} password={key}/>
                           <div className="text-xs">
                             <div className={`font-semibold ${textMain}`}>{ssid}</div>
                             <div className={`mt-0.5 font-mono text-[11px] ${textMuted}`}>
-                              {key ? "Пароль скрыт в QR" : "Открытая сеть"}
+                              {key ? "QR содержит пароль" : "Открытая сеть"}
                             </div>
                           </div>
                         </div>
@@ -3170,7 +3275,7 @@ export default function App() {
             >
               <div className="mb-3 flex items-center justify-between">
                 <h3 className={`text-sm font-semibold ${textMain}`}>
-                  Логи Forkop (последние 80 строк)
+                  Журнал прокси · последние 80 строк
                 </h3>
                 <button
                   onClick={() => setLogsModal(null)}

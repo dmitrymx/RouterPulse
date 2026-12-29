@@ -55,6 +55,8 @@ export interface RouterStats {
   proxy_engine: string;
   uptime_secs: number;
   load_1m: number;
+  cpu_count: number;
+  features: string[];
   cpu_temp_c: number | null;
   mem_total_kb: number;
   mem_avail_kb: number;
@@ -92,6 +94,8 @@ export interface ActiveConnection {
   source_ip: string;
   host: string;
   dst_port: string;
+  src_port: string;
+  dst_ip: string;
   network: string;
   chains: string[];
   upload: number;
@@ -152,6 +156,7 @@ export interface JitterResult {
   avg_ms: number;
   max_ms: number;
   jitter_ms: number;
+  samples: number[];
 }
 
 export interface ForkopSectionInfo {

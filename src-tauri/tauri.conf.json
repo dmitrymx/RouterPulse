@@ -1,8 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "RouterPulse",
-  "version": "1.7.0",
-  "identifier": "com.routerpulse.app",
+  "productName": "RouterPulse 2",
+  "version": "2.0.0",
+  "identifier": "com.routerpulse.v2",
   "build": {
     "beforeDevCommand": "npm run dev",
     "devUrl": "http://localhost:1420",
@@ -13,9 +13,9 @@
     "windows": [
       {
         "label": "main",
-        "title": "RouterPulse",
-        "width": 1020,
-        "height": 680,
+        "title": "RouterPulse 2",
+        "width": 1180,
+        "height": 800,
         "minWidth": 820,
         "minHeight": 560,
         "resizable": true,
@@ -30,14 +30,10 @@
   },
   "bundle": {
     "active": true,
-    "targets": ["nsis", "app", "dmg"],
+    "targets": ["nsis"],
     "icon": [
       "icons/icon.png",
-      "icons/icon.ico",
-      "icons/icon.icns"
-    ],
-    "macOS": {
-      "minimumSystemVersion": "10.15"
-    }
+      "icons/icon.ico"
+    ]
   }
 }

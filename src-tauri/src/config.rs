@@ -29,21 +29,55 @@ impl Default for RouterConfig {
     }
 }
 
-fn config_path() -> Result<PathBuf, String> {
-    let base = dirs::config_dir().ok_or("Не удалось найти папку конфигурации")?;
-    let dir = base.join("RouterPulse");
-    fs::create_dir_all(&dir).map_err(|e| format!("Ошибка создания папки конфига: {e}"))?;
-    Ok(dir.join("config.json"))
+
+fn profile() -> Result<PathBuf, String> {
+    Ok(dirs::config_dir().ok_or("Нет папки настроек")?.join("RouterPulse2").join("profile.dat"))
+}
+
+fn protect(data: &[u8], encrypt: bool) -> Result<Vec<u8>, String> {
+    use windows_sys::Win32::{Foundation::LocalFree, Security::Cryptography::*};
+    use std::ptr::{null, null_mut};
+    let input = CRYPT_INTEGER_BLOB { cbData: data.len().try_into().map_err(|_| "Размер профиля")?, pbData: data.as_ptr() as *mut u8 };
+    let mut out = CRYPT_INTEGER_BLOB { cbData: 0, pbData: null_mut() };
+    // DPAPI allocates the output with LocalAlloc. Only copy it on success.
+    unsafe {
+        let ok = if encrypt {
+            CryptProtectData(&input, null(), null(), null(), null(), CRYPTPROTECT_UI_FORBIDDEN, &mut out)
+        } else {
+            CryptUnprotectData(&input, null_mut(), null(), null(), null(), CRYPTPROTECT_UI_FORBIDDEN, &mut out)
+        };
+        if ok == 0 { return Err(std::io::Error::last_os_error().to_string()); }
+        let bytes = std::slice::from_raw_parts(out.pbData, out.cbData as usize).to_vec();
+        LocalFree(out.pbData.cast());
+        Ok(bytes)
+    }
 }
 
 pub fn load_config() -> Option<RouterConfig> {
-    let path = config_path().ok()?;
-    let raw = fs::read_to_string(path).ok()?;
-    serde_json::from_str(&raw).ok()
+    let path = profile().ok()?;
+    if path.exists() {
+        return serde_json::from_slice(&protect(&fs::read(path).ok()?, false).ok()?).ok();
+    }
+    let lab = dirs::config_dir()?.join("RouterPulseLab").join("profile.dat");
+    if lab.exists() {
+        return serde_json::from_slice(&protect(&fs::read(lab).ok()?, false).ok()?).ok();
+    }
+    let old = dirs::config_dir()?.join("RouterPulse").join("config.json");
+    serde_json::from_slice(&fs::read(old).ok()?).ok()
 }
 
 pub fn save_config(cfg: &RouterConfig) -> Result<(), String> {
-    let path = config_path()?;
-    let data = serde_json::to_string_pretty(cfg).map_err(|e| e.to_string())?;
-    fs::write(path, data).map_err(|e| format!("Ошибка записи конфига: {e}"))
+    let path = profile()?;
+    let data = protect(&serde_json::to_vec(cfg).map_err(|e| e.to_string())?, true)?;
+    fs::create_dir_all(path.parent().unwrap()).map_err(|e| e.to_string())?;
+    let temp = path.with_extension("tmp");
+    fs::write(&temp, data).and_then(|_| fs::rename(temp, path)).map_err(|e| e.to_string())
+}
+
+#[test]
+fn profile_roundtrip() {
+    let plain = b"demo-only-profile";
+    let encrypted = protect(plain, true).unwrap();
+    assert_ne!(encrypted, plain);
+    assert_eq!(protect(&encrypted, false).unwrap(), plain);
 }

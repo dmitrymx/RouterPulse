@@ -21,3 +21,58 @@
 ::-webkit-scrollbar-thumb:hover {
   background: rgba(148, 163, 184, 0.38);
 }
+
+body {font-variant-numeric:tabular-nums}
+button:enabled,select,summary {cursor:pointer}
+button:disabled {cursor:not-allowed}
+button:focus-visible,select:focus-visible,input:focus-visible,summary:focus-visible {outline:2px solid #388bff;outline-offset:2px}
+.lab-tabs {display:flex;gap:4px;padding:4px;border-radius:13px;background:#1a2539;color:#b9c9e0}
+.lab-tabs button {flex:1;padding:8px 4px;border-radius:10px;font-size:13px;font-weight:600;white-space:nowrap}
+.lab-tabs button[aria-pressed=true] {background:#334566;color:white;box-shadow:0 1px 4px #0f172a24}
+.lab-tabs.lab-light {background:#e5ecf6;color:#415476}
+.lab-light button[aria-pressed=true] {background:white;color:#1657d9}
+@media (hover:hover) and (pointer:fine) {
+  button:enabled:hover {filter:brightness(1.09)}
+  .lab-tabs button[aria-pressed=false]:hover {background:#669fff22}
+}
+@media (prefers-reduced-motion:no-preference) {
+  button {transition:background-color .15s ease-out,transform .15s ease-out,box-shadow .15s ease-out}
+  button:enabled:active {transform:scale(.982)}
+}
+@media (prefers-reduced-motion:reduce) {
+  *,*::before,*::after {animation:none!important;transition:none!important}
+}
+@media(max-width:940px) {main {padding:16px!important} aside {width:180px!important}}
+@media(max-width:1020px) {.lab-tabs button {font-size:12px}}
+
+.pulse {--ink:#172846;--accent:#135def;--hair:#dbe4f1;--sub:#546986;--nav:#eef4ff;--surface:#fff;--bg:#f4f7fc;--soft:#ecf2fb;--teal:#007b71;color:var(--ink)}
+.pulse.night {--ink:#e7eefb;--accent:#8cb5ff;--hair:#25354b;--sub:#a4b6d2;--nav:#1b3050;--surface:#111e31;--bg:#0a1322;--soft:#1d2b42;--teal:#53dcc5}
+.pulse main {background:var(--bg);scrollbar-gutter:stable}
+.pulse main>div.space-y-5,.pulse main>div.space-y-4 {max-width:1300px;margin-inline:auto}
+.pulse aside {background:var(--surface);border-color:var(--hair);padding:21px 14px 14px}
+.pulse aside nav button {padding:12px 14px;border-radius:12px;color:var(--sub);font-size:14px;gap:12px}
+.pulse aside nav button[aria-current] {background:var(--nav);color:var(--accent);box-shadow:none;font-weight:650}
+.pulse aside nav button[aria-current]:after {content:"";margin-left:auto;background:currentColor;width:6px;height:6px;border-radius:50%}
+.pulse main .rounded-2xl.border {border-color:var(--hair);background:var(--surface);box-shadow:0 2px 6px #19387008}
+.pulse .text-xs {font-size:13px;line-height:1.42}
+.pulse .text-\[11px\] {font-size:12px;line-height:1.45}
+.pulse h2 {letter-spacing:-.03em;font-size:23px}
+.pulse main h3 {letter-spacing:-.012em}
+.pulse.day .text-emerald-500 {color:#007968}
+.pulse.day .text-amber-500 {color:#a95906}
+.pulse.day .text-blue-500 {color:#1156ce}
+.pulse.day .text-slate-400 {color:#5d708c}
+.pulse.day .lab-tabs {background:#e5edf8;color:#4e6482}
+.pulse.day .lab-tabs button[aria-pressed=true] {background:white;color:#1657d9}
+.pulse button:disabled {opacity:.68}
+.pulse button[hidden],.pulse [hidden]{display:none}
+.lockbox {display:flex;align-items:center;gap:10px;text-align:left;background:var(--soft);color:var(--ink);border-radius:13px;margin:16px 0;padding:12px;font-weight:600;font-size:13px}
+.lockbox svg {color:var(--teal)}
+.lockbox small,.summary-bar small {display:block;margin-top:3px;font-size:12px;font-weight:400;color:var(--sub)}
+.lockbox.editing {background:#ffa62121;color:var(--ink)}
+.summary-bar {width:100%;display:grid;grid-template-columns:1.32fr 1.15fr 1fr 1fr auto;align-items:center;gap:12px;padding:17px 20px;text-align:left;color:#fff;background:linear-gradient(112deg,#123568,#134e96 58%,#006e7e);border-radius:17px}
+.summary-bar small {color:#d5e7fc}
+.summary-bar b {font-weight:600;font-size:15px}
+.summary-bar span+span {padding-left:16px;border-left:1px solid #ffffff38}
+@media(max-width:1010px){.summary-bar {grid-template-columns:1fr 1fr 1fr auto}.summary-bar span:nth-child(2){display:none}.pulse aside nav button{padding:10px 7px;gap:7px}.pulse .text-xs{font-size:12px}}
+@media(max-height:670px){.pulse aside{padding-block:10px}.pulse aside nav button{padding-block:7px}.pulse aside>div:first-child{margin-bottom:10px}.lockbox{margin:8px 0;padding:7px}.pulse aside>div:last-child>div:last-child{display:none}}

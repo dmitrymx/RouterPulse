@@ -33,6 +33,8 @@ pub struct ActiveConnection {
     pub source_ip: String,
     pub host: String,
     pub dst_port: String,
+    pub src_port: String,
+    pub dst_ip: String,
     pub network: String,
     pub chains: Vec<String>,
     pub upload: u64,
@@ -48,7 +50,7 @@ pub struct ConnectionsSnapshot {
 }
 
 fn build_client() -> Result<Client, String> {
-    Client::builder()
+    Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(5))
         .build()
         .map_err(|e| e.to_string())
@@ -164,7 +166,7 @@ pub async fn ping_proxies(
     cfg: &RouterConfig,
     names: Vec<String>,
 ) -> Result<HashMap<String, Option<u64>>, String> {
-    let client = Client::builder()
+    let client = Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_millis(3800))
         .build()
         .map_err(|e| e.to_string())?;
@@ -295,6 +297,7 @@ pub async fn get_connections(cfg: &RouterConfig) -> Result<ConnectionsSnapshot, 
         .map_err(|e| format!("Ошибка Clash API /connections: {e}"))?;
     let val: Value = resp.json().await.map_err(|e| e.to_string())?;
 
+    if !matches!(val.get("connections"), Some(Value::Array(_) | Value::Null)) { return Err("Нет данных /connections".into()); }
     let upload_total = val.get("uploadTotal").and_then(|v| v.as_u64()).unwrap_or(0);
     let download_total = val
         .get("downloadTotal")
@@ -350,6 +353,8 @@ pub async fn get_connections(cfg: &RouterConfig) -> Result<ConnectionsSnapshot, 
                 source_ip,
                 host,
                 dst_port,
+                src_port: meta.and_then(|m| m.get("sourcePort")).map(|v| v.to_string().trim_matches('"').to_owned()).unwrap_or_default(),
+                dst_ip: meta.and_then(|m| m.get("destinationIP")).and_then(Value::as_str).unwrap_or_default().into(),
                 network,
                 chains,
                 upload: item.get("upload").and_then(|v| v.as_u64()).unwrap_or(0),

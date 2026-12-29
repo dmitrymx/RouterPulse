@@ -55,6 +55,8 @@ pub struct RouterStats {
     pub proxy_engine: String,
     pub uptime_secs: u64,
     pub load_1m: f64,
+    pub cpu_count: u32,
+    pub features: Vec<String>,
     pub cpu_temp_c: Option<f64>,
     pub mem_total_kb: u64,
     pub mem_avail_kb: u64,
@@ -128,6 +130,7 @@ pub struct JitterResult {
     pub avg_ms: f64,
     pub max_ms: f64,
     pub jitter_ms: f64,
+    pub samples: Vec<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -148,6 +151,20 @@ pub struct ConnectionTestResult {
     pub error: Option<String>,
 }
 
+static WRITES: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+
+#[tauri::command]
+fn allow_changes(enabled:bool)->Result<(),String>{
+    *WRITES.lock().map_err(|_|"Ошибка блокировки")?=enabled.then(std::time::Instant::now);
+    Ok(())
+}
+fn require_write()->Result<(),String>{
+    if WRITES.lock().map_err(|_|"Ошибка блокировки")?.is_some_and(|t|t.elapsed().as_secs()<600){return Ok(())}
+    Err("Режим наблюдения. Для изменений нажмите замок в боковом меню.".into())
+}
+#[test]
+fn starts_locked(){ assert!(require_write().is_err()); }
+
 #[tauri::command]
 fn get_saved_config() -> Option<RouterConfig> {
     config::load_config()
@@ -158,151 +175,59 @@ fn save_router_config(cfg: RouterConfig) -> Result<(), String> {
     config::save_config(&cfg)
 }
 
-#[cfg(target_os = "macos")]
-fn macos_launch_agent_path() -> Result<std::path::PathBuf, String> {
-    let home = dirs::home_dir().ok_or("Не удалось определить домашнюю директорию")?;
-    Ok(home
-        .join("Library")
-        .join("LaunchAgents")
-        .join("com.routerpulse.app.plist"))
-}
-
-#[cfg(target_os = "macos")]
-fn xml_escape(input: &str) -> String {
-    input
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&apos;")
-}
-
 #[tauri::command]
 fn get_autostart() -> bool {
-    #[cfg(target_os = "windows")]
-    {
-        let out = Command::new("reg")
-            .args([
-                "query",
-                r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
-                "/v",
-                "RouterPulse",
-            ])
-            .output();
-        matches!(out, Ok(o) if o.status.success())
-    }
-    #[cfg(target_os = "macos")]
-    {
-        macos_launch_agent_path()
-            .map(|p| p.exists())
-            .unwrap_or(false)
-    }
-    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-    {
-        false
-    }
+    let out = Command::new("reg")
+        .args([
+            "query",
+            r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
+            "/v",
+            "RouterPulse2",
+        ])
+        .output();
+    matches!(out, Ok(o) if o.status.success())
 }
 
 #[tauri::command]
 fn set_autostart(enable: bool) -> Result<(), String> {
-    #[cfg(target_os = "windows")]
-    {
-        if enable {
-            let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-            let exe_str = format!("\"{}\"", exe.display());
-            let status = Command::new("reg")
-                .args([
-                    "add",
-                    r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
-                    "/v",
-                    "RouterPulse",
-                    "/t",
-                    "REG_SZ",
-                    "/d",
-                    &exe_str,
-                    "/f",
-                ])
-                .status()
-                .map_err(|e| e.to_string())?;
-            if !status.success() {
-                return Err("Не удалось добавить в автозапуск".into());
-            }
-        } else {
-            let _ = Command::new("reg")
-                .args([
-                    "delete",
-                    r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
-                    "/v",
-                    "RouterPulse",
-                    "/f",
-                ])
-                .status();
-        }
-        Ok(())
-    }
-    #[cfg(target_os = "macos")]
-    {
-        let plist_path = macos_launch_agent_path()?;
-        if enable {
-            if let Some(parent) = plist_path.parent() {
-                std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-            }
-            let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-            let exe_escaped = xml_escape(&exe.display().to_string());
-            let plist = format!(
-                r#"<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-    <key>Label</key>
-    <string>com.routerpulse.app</string>
-    <key>ProgramArguments</key>
-    <array>
-        <string>{exe_escaped}</string>
-    </array>
-    <key>RunAtLoad</key>
-    <true/>
-    <key>KeepAlive</key>
-    <false/>
-</dict>
-</plist>
-"#
-            );
-            std::fs::write(&plist_path, plist).map_err(|e| e.to_string())?;
-        } else if plist_path.exists() {
-            std::fs::remove_file(&plist_path).map_err(|e| e.to_string())?;
-        }
-        Ok(())
-    }
-    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-    {
-        let _ = enable;
-        Err("Автозапуск поддерживается только на Windows и macOS".into())
-    }
-}
-
-#[tauri::command]
-fn send_notification(title: String, body: String) -> Result<(), String> {
-    #[cfg(target_os = "macos")]
-    {
-        let script = "on run argv\ndisplay notification (item 2 of argv) with title (item 1 of argv)\nend run";
-        Command::new("osascript")
-            .args(["-e", script, "--", &title, &body])
-            .spawn()
+    if enable {
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        let exe_str = format!("\"{}\"", exe.display());
+        let status = Command::new("reg")
+            .args([
+                "add",
+                r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
+                "/v",
+                "RouterPulse2",
+                "/t",
+                "REG_SZ",
+                "/d",
+                &exe_str,
+                "/f",
+            ])
+            .status()
             .map_err(|e| e.to_string())?;
-        Ok(())
+        if !status.success() {
+            return Err("Не удалось добавить в автозапуск".into());
+        }
+    } else {
+        let _ = Command::new("reg")
+            .args([
+                "delete",
+                r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
+                "/v",
+                "RouterPulse2",
+                "/f",
+            ])
+            .status();
     }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = (title, body);
-        Ok(())
-    }
+    Ok(())
 }
 
 #[tauri::command]
 async fn test_connection(cfg: RouterConfig) -> ConnectionTestResult {
     let ssh_res = ssh::exec_ssh(&cfg, "cat /proc/sys/kernel/hostname", 6).await;
-    let clash_res = clash::get_version(&cfg).await;
+    let clash_res = if ssh_res.is_ok(){clash::get_version(&cfg).await}else{Err("API не проверялся без подтверждения SSH".into())};
 
     let (ssh_ok, router_hostname, ssh_err) = match ssh_res {
         Ok(h) => (true, h.trim().to_string(), None),
@@ -337,6 +262,8 @@ echo "===HOST==="
 cat /proc/sys/kernel/hostname 2>/dev/null
 echo "===UPTIME==="
 cat /proc/uptime 2>/dev/null
+echo "===CORES==="
+grep -c "^processor" /proc/cpuinfo
 echo "===LOAD==="
 cat /proc/loadavg 2>/dev/null
 echo "===TEMP==="
@@ -367,18 +294,31 @@ elif [ -x /usr/bin/podkop ]; then echo "podkop"
 elif [ -f /etc/init.d/nikki ]; then echo "nikki"
 elif [ -f /etc/init.d/mihomo ]; then echo "mihomo"
 elif [ -f /etc/init.d/homeproxy ]; then echo "homeproxy"
+elif [ -x /etc/init.d/openclash ]; then echo "openclash"
+elif [ -x /etc/init.d/passwall2 ]; then echo "passwall2"
+elif [ -x /etc/init.d/passwall ]; then echo "passwall"
+elif [ -x /etc/init.d/sing-box ]; then echo "sing-box"
+elif [ -x /etc/init.d/xray ]; then echo "xray"
 else echo "generic"
 fi
+echo "===FEATURES==="
+for svc in sqm zapret firewall; do [ -x "/etc/init.d/$svc" ] && echo "$svc"; done
+for util in iw etherwake sysupgrade ping; do command -v "$util" >/dev/null && echo "$util"; done
+[ -r /proc/net/nf_conntrack ] && echo conntrack
 echo "===LEASES==="
 cat /tmp/dhcp.leases 2>/dev/null
 echo "===ARP==="
-ip neigh show dev br-lan 2>/dev/null
+LAN=$(ubus call network.interface.lan status 2>/dev/null | jsonfilter -e '@.l3_device' 2>/dev/null)
+ip neigh show dev "${LAN:-br-lan}" 2>/dev/null
 echo "===AWG==="
 awg show awg0 dump 2>/dev/null | tail -n +2
 echo "===AWGNAMES==="
 uci show network 2>/dev/null | grep -E 'amneziawg_awg0.*\.(description|allowed_ips)='
 echo "===PORTS==="
-for p in wan lan1 lan2 lan3 lan4 eth0 eth1; do
+for path in /sys/class/net/*; do
+  p=${path##*/}
+  case "$p" in lo|br-*|wlan*|phy*|wg*|tun*|*.*) continue;; esac
+  [ -e "$path/device" ] || [ -e "$path/phys_port_name" ] || continue
   if [ -d "/sys/class/net/$p" ]; then
     c=$(cat "/sys/class/net/$p/carrier" 2>/dev/null || echo 0)
     s=$(cat "/sys/class/net/$p/speed" 2>/dev/null || echo 0)
@@ -394,6 +334,7 @@ uci show firewall 2>/dev/null | grep 'firewall.rp_block_.*\.src_mac='
 "#;
 
     let raw = ssh::exec_ssh(&cfg, cmd, 8).await?;
+    if !raw.contains("===BLOCKED===") || !raw.contains("MemTotal:") { return Err("Неполный ответ роутера".into()); }
     Ok(parse_router_stats(&raw))
 }
 
@@ -402,6 +343,8 @@ fn parse_router_stats(raw: &str) -> RouterStats {
     let mut hostname = "OpenWrt".to_string();
     let mut proxy_engine = "generic".to_string();
     let mut uptime_secs = 0u64;
+    let mut features=Vec::new();
+    let mut cpu_count = 0u32;
     let mut load_1m = 0.0f64;
     let mut cpu_temp_c = None;
     let mut mem_total_kb = 0u64;
@@ -446,6 +389,7 @@ fn parse_router_stats(raw: &str) -> RouterStats {
                     uptime_secs = first.parse::<f64>().unwrap_or(0.0) as u64;
                 }
             }
+            "===CORES===" => cpu_count = l.parse().unwrap_or(0),
             "===LOAD===" => {
                 if let Some(first) = l.split_whitespace().next() {
                     load_1m = first.parse::<f64>().unwrap_or(0.0);
@@ -501,6 +445,7 @@ fn parse_router_stats(raw: &str) -> RouterStats {
                     }
                 }
             },
+            "===FEATURES===" => features.push(l.to_string()),
             "===ENGINE===" => proxy_engine = l.to_string(),
             "===LEASES===" => {
                 let parts: Vec<&str> = l.split_whitespace().collect();
@@ -639,6 +584,8 @@ fn parse_router_stats(raw: &str) -> RouterStats {
         proxy_engine,
         uptime_secs,
         load_1m,
+        cpu_count,
+        features,
         cpu_temp_c,
         mem_total_kb,
         mem_avail_kb,
@@ -661,6 +608,7 @@ async fn get_proxies(cfg: RouterConfig) -> Result<ProxiesResponse, String> {
 
 #[tauri::command]
 async fn select_proxy(cfg: RouterConfig, group: String, proxy: String) -> Result<(), String> {
+    require_write()?;
     clash::select_proxy(&cfg, &group, &proxy).await
 }
 
@@ -679,11 +627,13 @@ async fn get_connections(cfg: RouterConfig) -> Result<ConnectionsSnapshot, Strin
 
 #[tauri::command]
 async fn close_connection(cfg: RouterConfig, id: String) -> Result<(), String> {
+    require_write()?;
     clash::close_connection(&cfg, &id).await
 }
 
 #[tauri::command]
 async fn close_all_connections(cfg: RouterConfig) -> Result<(), String> {
+    require_write()?;
     clash::close_all_connections(&cfg).await
 }
 
@@ -694,6 +644,7 @@ async fn set_game_dscp(
     port: String,
     src_ip: String,
 ) -> Result<String, String> {
+    require_write()?;
     let port_clean = port.trim();
     let ip_clean = src_ip.trim();
 
@@ -736,7 +687,7 @@ async fn set_game_dscp(
         }
         parts.push("uci commit firewall && /etc/init.d/firewall reload 2>&1".to_string());
         let cmd = parts.join(" && ");
-        ssh::exec_ssh(&cfg, &cmd, 15).await?;
+        ssh::checked(&cfg, &cmd, 15).await?;
         Ok(format!(
             "DSCP EF (CAKE Voice) включён{}{}",
             if !port_clean.is_empty() { format!(" • UDP {port_clean}") } else { String::new() },
@@ -744,7 +695,7 @@ async fn set_game_dscp(
         ))
     } else {
         let cmd = "uci -q delete firewall.rp_game_dscp; uci commit firewall && /etc/init.d/firewall reload 2>&1";
-        ssh::exec_ssh(&cfg, cmd, 15).await?;
+        ssh::checked(&cfg, cmd, 15).await?;
         Ok("DSCP-приоритет игр отключён".into())
     }
 }
@@ -754,8 +705,10 @@ async fn check_nat_3074(cfg: RouterConfig) -> Result<String, String> {
     let cmd = r#"
 for s in $(uci show firewall | grep "=redirect" | cut -d. -f2 | cut -d= -f1); do
   p=$(uci -q get firewall.$s.src_dport)
-  case "$p" in
-    *3074*)
+  proto=$(uci -q get firewall.$s.proto)
+  case " $proto " in *" udp "*|*" tcpudp "*|*" all "*) ;; *) continue;; esac
+  case " $p " in
+    *" 3074 "*)
       ip=$(uci -q get firewall.$s.dest_ip)
       en=$(uci -q get firewall.$s.enabled)
       [ "$en" != "0" ] && echo "OPEN:$ip:$s" && exit 0
@@ -770,19 +723,20 @@ echo "CLOSED"
 
 #[tauri::command]
 async fn set_nat_3074(cfg: RouterConfig, enable: bool, dest_ip: String) -> Result<String, String> {
+    require_write()?;
     let ip_clean = dest_ip.trim();
     if enable {
-        if ip_clean.is_empty() || !ip_clean.chars().all(|c| c.is_ascii_digit() || c == '.') {
-            return Err("Укажите корректный IPv4-адрес ПК (например 192.168.1.105)".into());
+        if !ip_clean.parse::<std::net::Ipv4Addr>().is_ok_and(|ip|ip.is_private()) {
+            return Err("Укажите частный IPv4-адрес игрового устройства".into());
         }
         let cmd = format!(
             "(uci -q delete firewall.rp_nat_3074 || true) && uci set firewall.rp_nat_3074=redirect && uci set firewall.rp_nat_3074.name='RouterPulse CoD NAT 3074' && uci set firewall.rp_nat_3074.src='wan' && uci set firewall.rp_nat_3074.dest='lan' && uci set firewall.rp_nat_3074.proto='udp' && uci set firewall.rp_nat_3074.src_dport='3074' && uci set firewall.rp_nat_3074.dest_ip='{ip_clean}' && uci set firewall.rp_nat_3074.dest_port='3074' && uci set firewall.rp_nat_3074.target='DNAT' && uci set firewall.rp_nat_3074.enabled='1' && uci commit firewall && /etc/init.d/firewall reload 2>&1"
         );
-        ssh::exec_ssh(&cfg, &cmd, 15).await?;
-        Ok(format!("Проброс UDP 3074 → {ip_clean} (NAT Open) включён!"))
+        ssh::checked(&cfg, &cmd, 15).await?;
+        Ok(format!("Проброс UDP 3074 → {ip_clean} включён!"))
     } else {
         let cmd = "(uci -q delete firewall.rp_nat_3074 || true) && uci commit firewall && /etc/init.d/firewall reload 2>&1";
-        ssh::exec_ssh(&cfg, cmd, 15).await?;
+        ssh::checked(&cfg, cmd, 15).await?;
         Ok("Проброс UDP 3074 (RouterPulse) удалён".into())
     }
 }
@@ -800,11 +754,12 @@ done
 
 #[tauri::command]
 async fn run_ssh_command(cfg: RouterConfig, command: String) -> Result<String, String> {
+    require_write()?;
     let trimmed = command.trim();
     if trimmed.is_empty() {
         return Err("Введите команду".into());
     }
-    ssh::exec_ssh(&cfg, trimmed, 20).await
+    ssh::checked(&cfg, trimmed, 20).await
 }
 
 #[tauri::command]
@@ -850,6 +805,7 @@ done | sort -u
 
 #[tauri::command]
 async fn set_device_block(cfg: RouterConfig, mac: String, block: bool) -> Result<String, String> {
+    require_write()?;
     let clean_mac: String = mac
         .chars()
         .filter(|c| c.is_ascii_hexdigit() || *c == ':')
@@ -869,7 +825,7 @@ async fn set_device_block(cfg: RouterConfig, mac: String, block: bool) -> Result
             "uci -q delete firewall.{rule_name}; uci commit firewall && /etc/init.d/firewall reload 2>&1"
         )
     };
-    ssh::exec_ssh(&cfg, &cmd, 15).await?;
+    ssh::checked(&cfg, &cmd, 15).await?;
     Ok(if block {
         format!("Интернет для {clean_mac} поставлен на паузу")
     } else {
@@ -879,6 +835,7 @@ async fn set_device_block(cfg: RouterConfig, mac: String, block: bool) -> Result
 
 #[tauri::command]
 async fn set_night_schedule(cfg: RouterConfig, mac: String, enable: bool) -> Result<String, String> {
+    require_write()?;
     let clean_mac: String = mac
         .chars()
         .filter(|c| c.is_ascii_hexdigit() || *c == ':')
@@ -898,7 +855,7 @@ async fn set_night_schedule(cfg: RouterConfig, mac: String, enable: bool) -> Res
             "uci -q delete firewall.{rule_name}; uci commit firewall && /etc/init.d/firewall reload 2>&1"
         )
     };
-    ssh::exec_ssh(&cfg, &cmd, 15).await?;
+    ssh::checked(&cfg, &cmd, 15).await?;
     Ok(if enable {
         format!("Ночной режим (22:30–07:30) включён для {clean_mac}")
     } else {
@@ -908,6 +865,7 @@ async fn set_night_schedule(cfg: RouterConfig, mac: String, enable: bool) -> Res
 
 #[tauri::command]
 async fn pin_static_ip(cfg: RouterConfig, mac: String, ip: String, name: String) -> Result<String, String> {
+    require_write()?;
     let clean_mac: String = mac
         .chars()
         .filter(|c| c.is_ascii_hexdigit() || *c == ':')
@@ -930,12 +888,13 @@ async fn pin_static_ip(cfg: RouterConfig, mac: String, ip: String, name: String)
     let cmd = format!(
         "uci set dhcp.{sec}=host && uci set dhcp.{sec}.name='{host_label}' && uci set dhcp.{sec}.mac='{clean_mac}' && uci set dhcp.{sec}.ip='{clean_ip}' && uci commit dhcp && /etc/init.d/dnsmasq reload 2>&1"
     );
-    ssh::exec_ssh(&cfg, &cmd, 12).await?;
+    ssh::checked(&cfg, &cmd, 12).await?;
     Ok(format!("IP {clean_ip} закреплён за {clean_mac}"))
 }
 
 #[tauri::command]
 async fn wake_on_lan(cfg: RouterConfig, mac: String) -> Result<String, String> {
+    require_write()?;
     let clean: String = mac
         .chars()
         .filter(|c| c.is_ascii_hexdigit() || *c == ':')
@@ -943,12 +902,13 @@ async fn wake_on_lan(cfg: RouterConfig, mac: String) -> Result<String, String> {
     if clean.len() < 17 {
         return Err("Некорректный MAC-адрес".into());
     }
-    let cmd = format!("etherwake -i br-lan -b {clean} 2>&1 || echo 'OK'");
-    ssh::exec_ssh(&cfg, &cmd, 8).await
+    let cmd = format!("etherwake -i br-lan -b {clean} 2>&1");
+    ssh::checked(&cfg, &cmd, 8).await
 }
 
 #[tauri::command]
 async fn run_diagnostic(cfg: RouterConfig, kind: String, target: String) -> Result<String, String> {
+    if matches!(kind.as_str(),"flush_dns"|"list_update"){require_write()?;}
     let safe_target: String = target
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || *c == '.' || *c == '-')
@@ -972,6 +932,7 @@ async fn run_diagnostic(cfg: RouterConfig, kind: String, target: String) -> Resu
         "speedtest" => "curl -sS -o /dev/null -w 'Скорость скачивания: %{speed_download} B/s | Время: %{time_total}s\n' --max-time 12 'https://speed.cloudflare.com/__down?bytes=15000000' 2>&1 | awk '{if($3+0>0){printf \"Скорость скачивания (Cloudflare 15MB): %.1f Мбит/с (за %s)\n\", ($3*8)/1000000, $6} else print}'".to_string(),
         _ => return Err("Неизвестная команда диагностики".into()),
     };
+    if matches!(kind.as_str(),"flush_dns"|"list_update"){return ssh::checked(&cfg,&cmd,25).await}
     ssh::exec_ssh(&cfg, &cmd, 25).await
 }
 
@@ -1003,27 +964,10 @@ fn open_url(url: String) -> Result<(), String> {
     if !url.starts_with("http://") && !url.starts_with("https://") {
         return Err("Недопустимый URL".into());
     }
-    #[cfg(target_os = "windows")]
-    {
-        Command::new("cmd")
-            .args(["/C", "start", "", &url])
-            .spawn()
-            .map_err(|e| e.to_string())?;
-    }
-    #[cfg(target_os = "macos")]
-    {
-        Command::new("open")
-            .arg(&url)
-            .spawn()
-            .map_err(|e| e.to_string())?;
-    }
-    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-    {
-        Command::new("xdg-open")
-            .arg(&url)
-            .spawn()
-            .map_err(|e| e.to_string())?;
-    }
+    Command::new("explorer.exe")
+        .arg(&url)
+        .spawn()
+        .map_err(|e| e.to_string())?;
     Ok(())
 }
 
@@ -1033,6 +977,7 @@ async fn toggle_service(
     service: String,
     enable: bool,
 ) -> Result<String, String> {
+    require_write()?;
     let cmd = match (service.as_str(), enable) {
         ("forkop", true) => "if [ -x /usr/bin/forkop ]; then /usr/bin/forkop start; elif [ -x /usr/bin/podkop ]; then /usr/bin/podkop start; elif [ -f /etc/init.d/nikki ]; then /etc/init.d/nikki start; elif [ -f /etc/init.d/mihomo ]; then /etc/init.d/mihomo start; elif [ -f /etc/init.d/homeproxy ]; then /etc/init.d/homeproxy start; else /etc/init.d/sing-box start; fi",
         ("forkop", false) => "if [ -x /usr/bin/forkop ]; then /usr/bin/forkop stop; elif [ -x /usr/bin/podkop ]; then /usr/bin/podkop stop; elif [ -f /etc/init.d/nikki ]; then /etc/init.d/nikki stop; elif [ -f /etc/init.d/mihomo ]; then /etc/init.d/mihomo stop; elif [ -f /etc/init.d/homeproxy ]; then /etc/init.d/homeproxy stop; else /etc/init.d/sing-box stop; fi",
@@ -1042,7 +987,7 @@ async fn toggle_service(
         ("zapret", false) => "/etc/init.d/zapret stop",
         _ => return Err("Неизвестный сервис".to_string()),
     };
-    ssh::exec_ssh(&cfg, cmd, 15).await
+    ssh::checked(&cfg, cmd, 15).await
 }
 
 fn guess_game(sport: u16, dport: u16, org: &str) -> String {
@@ -1067,7 +1012,7 @@ fn guess_game(sport: u16, dport: u16, org: &str) -> String {
 }
 
 #[tauri::command]
-async fn fetch_gaming_snapshot(cfg: RouterConfig, filter_ip: String) -> Result<GamingSnapshot, String> {
+async fn fetch_gaming_snapshot(cfg: RouterConfig, filter_ip: String, geo: bool) -> Result<GamingSnapshot, String> {
     let raw = ssh::exec_ssh(&cfg, "cat /proc/net/nf_conntrack 2>/dev/null", 8).await?;
     let mut talkers: HashMap<String, (u64, usize)> = HashMap::new();
     let mut candidates: Vec<(String, String, u16, u16, u64, u64)> = Vec::new();
@@ -1097,34 +1042,15 @@ async fn fetch_gaming_snapshot(cfg: RouterConfig, filter_ip: String) -> Result<G
             }
         }
 
-        if (src.starts_with("192.168.") || src.starts_with("10."))
-            && dport != 5353
-            && !dst.starts_with("224.")
-            && !dst.starts_with("239.")
-            && !dst.starts_with("192.168.")
-        {
+        let (Ok(lan), Ok(remote)) = (src.parse::<std::net::Ipv4Addr>(), dst.parse::<std::net::Ipv4Addr>()) else {continue};
+        if !lan.is_private() || remote.is_private() || remote.is_loopback() || remote.is_multicast()
+            || remote.is_broadcast() || remote.is_link_local() || remote.is_unspecified() {continue}
+        if dport != 5353 {
             let entry = talkers.entry(src.to_string()).or_insert((0, 0));
             entry.0 += total_bytes;
             entry.1 += 1;
         }
-
-        if !is_udp || total_pkts < 25 || dport == 53 || sport == 53 || dport == 5353 || dport == 123 {
-            continue;
-        }
-        // Only real LAN IPv4 devices (filters out router's own WAN VPN tunnels and IPv6 mDNS)
-        if !(src.starts_with("192.168.") || src.starts_with("10.")) {
-            continue;
-        }
-        if !dst.contains('.')
-            || dst.starts_with("192.168.")
-            || dst.starts_with("10.")
-            || dst.starts_with("127.")
-            || dst.starts_with("224.")
-            || dst.starts_with("239.")
-            || dst.starts_with("255.")
-        {
-            continue;
-        }
+        if !is_udp || (total_pkts > 0 && total_pkts < 25) || matches!(dport,53|5353|123) || sport==53 {continue}
         if !filter_ip.trim().is_empty() && src != filter_ip.trim() {
             continue;
         }
@@ -1144,7 +1070,7 @@ async fn fetch_gaming_snapshot(cfg: RouterConfig, filter_ip: String) -> Result<G
         let mut country = String::new();
         let mut city = String::new();
         let mut org = String::new();
-        if let Some(ref cl) = client {
+        if let Some(ref cl) = client.as_ref().filter(|_| geo) {
             if let Ok(resp) = cl.get(format!("https://ipinfo.io/{dst_ip}/json")).send().await {
                 if let Ok(v) = resp.json::<serde_json::Value>().await {
                     country = v.get("country").and_then(|x| x.as_str()).unwrap_or("").to_string();
@@ -1217,56 +1143,14 @@ async fn check_app_update() -> Result<AppUpdateInfo, String> {
         .get("assets")
         .and_then(|a| a.as_array())
         .and_then(|arr| {
-            #[cfg(target_os = "windows")]
-            {
-                arr.iter().find_map(|item| {
-                    let name = item.get("name")?.as_str()?;
-                    if name.ends_with(".exe") {
-                        item.get("browser_download_url")?.as_str().map(|s| s.to_string())
-                    } else {
-                        None
-                    }
-                })
-            }
-            #[cfg(target_os = "macos")]
-            {
-                let dmgs: Vec<(&str, &str)> = arr
-                    .iter()
-                    .filter_map(|item| {
-                        let name = item.get("name")?.as_str()?;
-                        if !name.to_lowercase().ends_with(".dmg") {
-                            return None;
-                        }
-                        let url = item.get("browser_download_url")?.as_str()?;
-                        Some((name, url))
-                    })
-                    .collect();
-
-                let arch = std::env::consts::ARCH;
-                let arch_match = dmgs.iter().find(|(name, _)| {
-                    let lower = name.to_lowercase();
-                    if arch == "aarch64" {
-                        lower.contains("aarch64") || lower.contains("arm64")
-                    } else if arch == "x86_64" {
-                        lower.contains("x86_64") || lower.contains("x64") || lower.contains("amd64")
-                    } else {
-                        false
-                    }
-                });
-                let universal_match = dmgs
-                    .iter()
-                    .find(|(name, _)| name.to_lowercase().contains("universal"));
-
-                arch_match
-                    .or(universal_match)
-                    .or_else(|| dmgs.first())
-                    .map(|(_, url)| (*url).to_string())
-            }
-            #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-            {
-                let _ = arr;
-                None
-            }
+            arr.iter().find_map(|item| {
+                let name = item.get("name")?.as_str()?;
+                if name.ends_with(".exe") {
+                    item.get("browser_download_url")?.as_str().map(|s| s.to_string())
+                } else {
+                    None
+                }
+            })
         });
 
     let parse_ver = |s: &str| -> (u32, u32, u32) {
@@ -1282,108 +1166,6 @@ async fn check_app_update() -> Result<AppUpdateInfo, String> {
         download_url,
         notes,
     })
-}
-
-#[tauri::command]
-async fn apply_app_update(app: tauri::AppHandle, download_url: String) -> Result<(), String> {
-    if !download_url.starts_with("https://github.com/") {
-        return Err("Недопустимый URL обновления".into());
-    }
-
-    #[cfg(target_os = "windows")]
-    {
-        let cur_exe = std::env::current_exe().map_err(|e| e.to_string())?;
-        let new_exe = cur_exe.with_extension("new.exe");
-
-        let client = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(60))
-            .user_agent("RouterPulse-Updater")
-            .build()
-            .map_err(|e| e.to_string())?;
-        let bytes = client
-            .get(&download_url)
-            .send()
-            .await
-            .map_err(|e| format!("Ошибка загрузки: {e}"))?
-            .bytes()
-            .await
-            .map_err(|e| format!("Ошибка чтения файла: {e}"))?;
-
-        if bytes.len() < 100_000 {
-            return Err("Скачанный файл повреждён".into());
-        }
-        std::fs::write(&new_exe, &bytes).map_err(|e| format!("Ошибка записи: {e}"))?;
-
-        let ps = format!(
-            "Start-Sleep -Seconds 1; Move-Item -Force '{}' '{}'; Start-Process '{}'",
-            new_exe.display(),
-            cur_exe.display(),
-            cur_exe.display()
-        );
-        Command::new("powershell")
-            .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &ps])
-            .spawn()
-            .map_err(|e| format!("Ошибка запуска обновлятеля: {e}"))?;
-
-        app.exit(0);
-        Ok(())
-    }
-
-    #[cfg(target_os = "macos")]
-    {
-        let _ = app;
-        let client = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(120))
-            .user_agent("RouterPulse-Updater")
-            .build()
-            .map_err(|e| e.to_string())?;
-        let bytes = client
-            .get(&download_url)
-            .send()
-            .await
-            .map_err(|e| format!("Ошибка загрузки: {e}"))?
-            .bytes()
-            .await
-            .map_err(|e| format!("Ошибка чтения файла: {e}"))?;
-
-        if bytes.len() < 100_000 {
-            return Err("Скачанный файл повреждён".into());
-        }
-
-        let raw_name = download_url
-            .rsplit('/')
-            .next()
-            .unwrap_or("RouterPulse-update.dmg")
-            .split('?')
-            .next()
-            .unwrap_or("RouterPulse-update.dmg");
-        let safe_name: String = raw_name
-            .chars()
-            .filter(|c| c.is_ascii_alphanumeric() || *c == '.' || *c == '-' || *c == '_')
-            .collect();
-        let file_name = if safe_name.to_lowercase().ends_with(".dmg") {
-            safe_name
-        } else {
-            "RouterPulse-update.dmg".to_string()
-        };
-
-        let target_dir = dirs::download_dir().unwrap_or_else(std::env::temp_dir);
-        let dmg_path = target_dir.join(file_name);
-        std::fs::write(&dmg_path, &bytes).map_err(|e| format!("Ошибка сохранения DMG: {e}"))?;
-
-        Command::new("open")
-            .arg(&dmg_path)
-            .spawn()
-            .map_err(|e| format!("Ошибка открытия DMG: {e}"))?;
-
-        Ok(())
-    }
-
-    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-    {
-        let _ = (app, download_url);
-        Err("Автообновление не поддерживается на этой платформе".into())
-    }
 }
 
 #[tauri::command]
@@ -1520,15 +1302,17 @@ async fn run_speedtest(cfg: RouterConfig, server: String) -> Result<SpeedtestRes
 }
 
 #[tauri::command]
-async fn measure_jitter(cfg: RouterConfig, target: String) -> Result<JitterResult, String> {
+async fn measure_jitter(cfg: RouterConfig, target: String, extended: bool) -> Result<JitterResult, String> {
     let safe: String = target
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || *c == '.' || *c == '-')
         .collect();
     let host = if safe.is_empty() { "1.1.1.1".to_string() } else { safe };
     // BusyBox ping on OpenWrt does not support fractional -i 0.2
-    let cmd = format!("ping -c 5 -W 1 {host} 2>&1");
-    let out = ssh::exec_ssh(&cfg, &cmd, 15).await?;
+    if host.starts_with('-') || host != target {return Err("Проверьте адрес".into());}
+    let count = if extended {30} else {5};
+    let cmd = format!("ping -c {count} -W 1 {host} 2>&1");
+    let out = ssh::exec_ssh(&cfg, &cmd, count + 12).await?;
 
     let mut times = Vec::new();
     for line in out.lines() {
@@ -1542,7 +1326,9 @@ async fn measure_jitter(cfg: RouterConfig, target: String) -> Result<JitterResul
         }
     }
 
-    let sent = 5u32;
+    let sent = out.lines().find(|l| l.contains("packets transmitted"))
+        .and_then(|l| l.split_whitespace().next()?.parse::<u32>().ok())
+        .filter(|n| *n > 0).ok_or("Нет итогов ping. Проверьте адрес и доступность ICMP")?;
     let received = times.len() as u32;
     let loss_pct = ((sent.saturating_sub(received)) as f64 / sent as f64) * 100.0;
     let (min_ms, avg_ms, max_ms, jitter_ms) = if times.is_empty() {
@@ -1572,6 +1358,7 @@ async fn measure_jitter(cfg: RouterConfig, target: String) -> Result<JitterResul
         avg_ms,
         max_ms,
         jitter_ms,
+        samples: times,
     })
 }
 
@@ -1633,6 +1420,7 @@ async fn get_forkop_sections(cfg: RouterConfig) -> Result<Vec<ForkopSectionInfo>
 
 #[tauri::command]
 async fn add_forkop_rule(cfg: RouterConfig, section: String, value: String) -> Result<String, String> {
+    require_write()?;
     let sec: String = section
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
@@ -1674,17 +1462,18 @@ async fn add_forkop_rule(cfg: RouterConfig, section: String, value: String) -> R
     };
 
     let cmd = format!(
-        "E=$( [ -x /usr/bin/forkop ] && echo forkop || ([ -x /usr/bin/podkop ] && echo podkop) ); [ -n \"$E\" ] && uci add_list $E.{sec}.{opt}='{final_val}' && uci commit $E && /usr/bin/$E reload 2>&1 || echo 'Поддерживается для Forkop / Podkop'"
+        "E=$( [ -x /usr/bin/forkop ] && echo forkop || ([ -x /usr/bin/podkop ] && echo podkop) ); [ -n \"$E\" ] && uci add_list $E.{sec}.{opt}='{final_val}' && uci commit $E && /usr/bin/$E reload 2>&1"
     );
-    ssh::exec_ssh(&cfg, &cmd, 20).await?;
+    ssh::checked(&cfg, &cmd, 20).await?;
     Ok(format!("Добавлено {final_val} в {sec} ({opt}) и применён reload"))
 }
 
 #[tauri::command]
 async fn update_forkop_subscription(cfg: RouterConfig) -> Result<String, String> {
-    ssh::exec_ssh(
+    require_write()?;
+    ssh::checked(
         &cfg,
-        "if [ -x /usr/bin/forkop ]; then /usr/bin/forkop subscription_update_async; elif [ -x /usr/bin/podkop ]; then /usr/bin/podkop list_update; else echo 'Не поддерживается для этого движка'; fi",
+        "if [ -x /usr/bin/forkop ]; then /usr/bin/forkop subscription_update_async; elif [ -x /usr/bin/podkop ]; then /usr/bin/podkop list_update; else exit 2; fi",
         12,
     )
     .await
@@ -1702,7 +1491,8 @@ async fn get_forkop_logs(cfg: RouterConfig) -> Result<String, String> {
 
 #[tauri::command]
 async fn restart_forkop(cfg: RouterConfig) -> Result<String, String> {
-    ssh::exec_ssh(
+    require_write()?;
+    ssh::checked(
         &cfg,
         "if [ -x /usr/bin/forkop ]; then /usr/bin/forkop restart; elif [ -x /usr/bin/podkop ]; then /usr/bin/podkop restart; elif [ -f /etc/init.d/nikki ]; then /etc/init.d/nikki restart; elif [ -f /etc/init.d/mihomo ]; then /etc/init.d/mihomo restart; elif [ -f /etc/init.d/homeproxy ]; then /etc/init.d/homeproxy restart; else /etc/init.d/sing-box restart 2>&1; fi",
         20,
@@ -1712,20 +1502,21 @@ async fn restart_forkop(cfg: RouterConfig) -> Result<String, String> {
 
 #[tauri::command]
 async fn reboot_router(cfg: RouterConfig) -> Result<String, String> {
-    ssh::exec_ssh(&cfg, "reboot", 6).await
+    require_write()?;
+    ssh::checked(&cfg, "reboot", 6).await
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
         .setup(|app| {
-            let show_i = MenuItem::with_id(app, "show", "Открыть RouterPulse", true, None::<&str>)?;
+            let show_i = MenuItem::with_id(app, "show", "Открыть RouterPulse 2", true, None::<&str>)?;
             let quit_i = MenuItem::with_id(app, "quit", "Выход", true, None::<&str>)?;
             let menu = Menu::with_items(app, &[&show_i, &quit_i])?;
 
             let _tray = TrayIconBuilder::new()
                 .icon(app.default_window_icon().unwrap().clone())
-                .tooltip("RouterPulse — OpenWrt & Forkop")
+                .tooltip("RouterPulse 2 — OpenWrt & Forkop")
                 .menu(&menu)
                 .show_menu_on_left_click(false)
                 .on_menu_event(|app, event| match event.id.as_ref() {
@@ -1775,7 +1566,6 @@ pub fn run() {
             save_router_config,
             get_autostart,
             set_autostart,
-            send_notification,
             test_connection,
             fetch_router_stats,
             get_proxies,
@@ -1800,8 +1590,9 @@ pub fn run() {
             open_url,
             toggle_service,
             fetch_gaming_snapshot,
+            local_flows,
             check_app_update,
-            apply_app_update,
+            allow_changes,
             run_speedtest,
             measure_jitter,
             get_forkop_sections,
@@ -1811,18 +1602,65 @@ pub fn run() {
             restart_forkop,
             reboot_router
         ])
-        .build(tauri::generate_context!())
-        .expect("error while building RouterPulse")
-        .run(|app_handle, event| {
-            #[cfg(target_os = "macos")]
-            if let tauri::RunEvent::Reopen { .. } = event {
-                if let Some(w) = app_handle.get_webview_window("main") {
-                    let _ = w.show();
-                    let _ = w.unminimize();
-                    let _ = w.set_focus();
-                }
-            }
-            #[cfg(not(target_os = "macos"))]
-            let _ = (app_handle, event);
-        });
+        .run(tauri::generate_context!())
+        .expect("error while running RouterPulse");
+}
+
+#[derive(Serialize)]
+struct LocalFlow {
+    source_ip: String, dst_ip: String, src_port: String, dst_port: String,
+    network: String, bytes: u64,
+}
+
+fn parse_flow(line: &str) -> Option<LocalFlow> {
+    use std::net::IpAddr;
+    let field = |key: &str| line.split_whitespace().find_map(|v| v.strip_prefix(key));
+    let network = line.split_whitespace().find(|v| matches!(*v, "tcp" | "udp"))?;
+    let src = field("src=")?.parse::<IpAddr>().ok()?;
+    let dst = field("dst=")?.parse::<IpAddr>().ok()?;
+    if dst.is_multicast() || dst.is_loopback() || dst.is_unspecified() { return None; }
+    match src {
+        IpAddr::V4(ip) if !ip.is_private() => return None,
+        IpAddr::V6(ip) if ip.is_loopback() || ip.is_unicast_link_local() => return None,
+        _ => {}
+    }
+    let port = |key| field(key)?.parse::<u16>().ok().map(|n| n.to_string());
+    Some(LocalFlow { source_ip: src.to_string(), dst_ip: dst.to_string(),
+        src_port: port("sport=")?, dst_port: port("dport=")?, network: network.into(),
+        bytes: line.split_whitespace().filter_map(|s| s.strip_prefix("bytes=")?.parse::<u64>().ok()).sum() })
+}
+
+#[tauri::command]
+async fn local_flows(cfg: RouterConfig) -> Result<Vec<LocalFlow>, String> {
+    let raw = ssh::exec_ssh(&cfg, "cat /proc/net/nf_conntrack 2>/dev/null && echo END_RP", 8).await?;
+    if !raw.trim_end().ends_with("END_RP") { return Err("Нет доступа к conntrack".into()); }
+    Ok(raw.lines().filter_map(parse_flow).collect())
+}
+
+#[cfg(test)]
+mod lab_tests {
+    use super::*;
+    #[test]
+    fn original_direction() {
+        let f = parse_flow("ipv4 2 udp 17 src=172.16.0.5 dst=203.0.113.8 sport=53123 dport=4567 bytes=35 src=203.0.113.8 dst=172.16.0.5 sport=4567 dport=53123 bytes=50").unwrap();
+        assert_eq!((f.src_port.as_str(), f.dst_port.as_str(), f.bytes), ("53123","4567",85));
+        assert!(parse_flow("udp src=192.168.1.1 dst=224.0.0.1 sport=1 dport=2").is_none());
+    }
+    #[tokio::test]
+    #[ignore = "Reads a configured router over SSH and Clash GET"]
+    async fn live_read_only() {
+        let cfg = config::load_config().unwrap();
+        ssh::checked(&cfg,"true",6).await.unwrap();
+        assert!(ssh::checked(&cfg,"false",6).await.is_err());
+        let stats = fetch_router_stats(cfg.clone()).await.unwrap();
+        println!("ports={} features={:?}",stats.ports.len(),stats.features);
+        assert!(stats.mem_total_kb > 0 && stats.cpu_count > 0);
+        let flows = local_flows(cfg.clone()).await.unwrap();
+        let proxies = get_proxies(cfg.clone()).await.unwrap();
+        let ping = measure_jitter(cfg.clone(),cfg.host.clone(),false).await.unwrap();
+        assert_eq!(ping.sent,5);
+        assert!(ping.received>0);
+        let conns = get_connections(cfg).await.unwrap();
+        println!("cores={} devices={} flows={} nodes={} connections={}",stats.cpu_count,stats.devices.len(),flows.len(),proxies.nodes.len(),conns.connections.len());
+    }
 }
