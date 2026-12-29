@@ -228,6 +228,12 @@ export default function App() {
   const generation=useRef(0);
   const polling=useRef(false);
   const savedCfg=useRef(DEFAULT_CFG);
+  const [policy,setPolicy]=useState(()=>localStorage.getItem("rp-policy")||"10");
+  const [limit,setLimit]=useState(()=>Number(localStorage.getItem("rp-heat")||75));
+  const [watchGroup,setWatchGroup]=useState(()=>localStorage.getItem("rp-group")||"");
+  const [messages,setMessages]=useState<string[]>([]);
+  const [notice,setNotice]=useState("");
+  const [revision,restartMonitor]=useState(0);
   const [unlockedUntil,unlock]=useState(0);
   const writable=unlockedUntil>clock;
   const [historyHost,trackHost]=useState("");
@@ -309,25 +315,24 @@ export default function App() {
   });
   const prevWanIpRef = useRef<string | null>(null);
   const knownMacsRef = useRef<Set<string> | null>(null);
-  const lastTempAlertRef = useRef<number>(0);
+
 
   const sendAlert = (title: string, body: string) => {
     if (!alertsEnabled) return;
     showToast(`${title}: ${body}`);
-    try {
-      if (typeof Notification !== "undefined") {
-        if (Notification.permission === "granted") {
-          new Notification(title, { body });
-        } else if (Notification.permission !== "denied") {
-          Notification.requestPermission().then((p) => {
-            if (p === "granted") new Notification(title, { body });
-          });
-        }
-      }
-    } catch {
-      // ignore
-    }
+    void invoke("desktop_alert",{title,body}).catch(()=>{});
   };
+
+  useEffect(()=>{
+    if(!configured)return;
+    void invoke("monitor_alerts",{enabled:alertsEnabled,limit,group:watchGroup})
+      .then(()=>setNotice("")).catch(e=>setNotice(String(e)));
+  },[configured,alertsEnabled,limit,watchGroup,revision]);
+  useEffect(()=>{
+    if(tab!=="settings")return;
+    const read=()=>invoke<string[]>("alert_log").then(setMessages).catch(()=>{});
+    void read();const id=setInterval(read,5000);return ()=>clearInterval(id);
+  },[tab]);
 
   useEffect(() => {
     if (!stats) return;
@@ -341,16 +346,6 @@ export default function App() {
     }
     prevWanIpRef.current = wan;
 
-    if (stats.cpu_temp_c && stats.cpu_temp_c >= 75) {
-      const now = Date.now();
-      if (now - lastTempAlertRef.current > 5 * 60_000) {
-        lastTempAlertRef.current = now;
-        sendAlert(
-          "RouterPulse — Перегрев CPU",
-          `Температура роутера достигла ${stats.cpu_temp_c.toFixed(1)}°C`
-        );
-      }
-    }
   }, [stats]);
 
   useEffect(() => {
@@ -393,15 +388,17 @@ export default function App() {
     setTimeout(() => setToast((cur) => (cur === msg ? null : cur)), 3200);
   };
 
-  const changeLock=async(enabled:boolean)=>{
-    if(enabled&&!window.confirm("Разрешить изменения на 10 минут? Переключение VPN, настройки сети и SSH-команды влияют на настоящий роутер."))return;
-    try{await invoke("allow_changes",{enabled});unlock(enabled?Date.now()+600000:0)}
-    catch(e){showToast(String(e))}
+  const changeLock=async(enabled:boolean,mode=policy,ask=true)=>{
+    const minutes=mode==="30"?30:mode==="10"?10:0;
+    if(enabled&&ask&&!window.confirm("Разрешить изменения "+(minutes?"на "+minutes+" мин":"до выхода")+"? Это влияет на настоящий роутер."))return;
+    try{await invoke("allow_changes",{enabled,minutes});unlock(!enabled?0:minutes?Date.now()+minutes*60000:Infinity)}
+    catch(e){setNotice(String(e))}
   };
+  useEffect(()=>{if(configured&&policy==="always")void changeLock(true,policy,false)},[configured,policy]);
   useEffect(()=>{
     document.querySelector("main")?.scrollTo(0,0);
     if(tab!=="tools")setWifiList(null);
-    if(tab==="settings"&&writable)void changeLock(false);
+
   },[tab]);
   useEffect(()=>{
     if(!wifiList)return;
@@ -563,6 +560,9 @@ export default function App() {
       setTestRes(res);
       if (res.ssh_ok) {
         await invoke("save_router_config", { cfg });
+        if(savedCfg.current.host!==cfg.host){setWatchGroup("");localStorage.removeItem("rp-group")}
+        if(policy!=="always")void changeLock(false);
+        restartMonitor(v=>v+1);
         savedCfg.current=cfg;trackHost(cfg.host);
         editDscp.current=false;setDelays({});setStats(null);setProxies(null);setConns(null);setGaming(null);setSelectedGroup("");
         setJitterRes(null);logPing([]);addEvent([]);previous.current.clear();seenAt(0);
@@ -590,7 +590,7 @@ export default function App() {
     try {
       await invoke("set_autostart", { enable: next });
       setAutostart(next);
-      showToast(next ? "Автозапуск с Windows включён" : "Автозапуск отключён");
+      showToast(next ? "Автозапуск включён" : "Автозапуск отключён");
     } catch (e) {
       showToast(`Ошибка: ${e}`);
     }
@@ -1023,9 +1023,9 @@ export default function App() {
             <summary className="cursor-pointer font-semibold">Первый запуск · как подключиться</summary>
             <ol className="mt-2 list-decimal space-y-1 pl-4">
               <li>Подключитесь к своей локальной сети. Укажите адрес OpenWrt и порт SSH.</li>
-              <li>Для нового роутера откройте PowerShell и введите <code className="select-all">ssh -p {cfg.ssh_port} {cfg.username}@{cfg.host}</code>. Сверьте отпечаток ключа с доверенным источником до подтверждения. Завершите сеанс командой exit.</li>
+              <li>Для нового роутера откройте PowerShell или Терминал и введите <code className="select-all">ssh -p {cfg.ssh_port} {cfg.username}@{cfg.host}</code>. Сверьте отпечаток ключа с доверенным источником до подтверждения. Завершите сеанс командой exit.</li>
               <li>Введите пароль роутера. Clash API нужен только для функций прокси. Используйте его в доверенной сети.</li>
-              <li>После сохранения профиль защищён средствами Windows. Запуск всегда в режиме наблюдения.</li>
+              <li>После сохранения профиль защищён средствами системы. По умолчанию включено наблюдение.</li>
             </ol>
           </details>
           <div className="col-span-2">
@@ -1132,7 +1132,7 @@ export default function App() {
               className={`flex items-center justify-between rounded-xl border px-3.5 py-2.5 ${subCard}`}
             >
               <span className={`text-xs ${textMain}`}>
-                Запускать вместе с Windows
+                Запускать при входе в систему
               </span>
               <button
                 type="button"
@@ -1149,6 +1149,33 @@ export default function App() {
               </button>
             </div>
 
+            <section className={`space-y-3 rounded-xl border p-3 text-xs ${subCard}`}>
+              <label className="flex items-center justify-between gap-2">Доступ к изменениям
+              <select value={policy} className={`rounded-lg border p-2 ${inputCls}`} onChange={e=>{
+                const next=e.target.value;
+                if(next==="always"&&!confirm("Открывать управление при каждом запуске без таймера? Любой за этим компьютером сможет менять настройки роутера."))return;
+                localStorage.setItem("rp-policy",next);setPolicy(next);
+                if(next!=="always")void changeLock(false,next)
+              }}>
+              <option value="10">10 минут</option><option value="30">30 минут</option><option value="session">До выхода</option><option value="always">Всегда разрешать</option>
+              </select></label>
+              <p className={textMuted}>{policy==="always"?"Автоблокировка выключена. Замок в меню блокирует до перезапуска.":"Разрешите изменения кнопкой в боковом меню. Закрытие в трей не завершает работу."}</p>
+              <label className="flex items-center gap-2 font-semibold"><input type="checkbox" checked={alertsEnabled} onChange={e=>{setAlertsEnabled(e.target.checked);localStorage.setItem("rp_alerts",e.target.checked?"1":"0")}}/>Уведомления и фоновый контроль</label>
+              {alertsEnabled&&<>
+              <label className="flex items-center justify-between">Порог температуры
+                <select className={`rounded-lg border p-2 ${inputCls}`} value={limit} onChange={e=>{setLimit(+e.target.value);localStorage.setItem("rp-heat",e.target.value)}}>{[60,65,70,75,80,85,90].map(t=><option key={t} value={t}>{t} °C</option>)}</select></label>
+              <label className="flex items-center justify-between">Проверять VPN
+                <select className={`max-w-[65%] rounded-lg border p-2 ${inputCls}`} value={watchGroup} onChange={e=>{setWatchGroup(e.target.value);localStorage.setItem("rp-group",e.target.value)}}>
+                  <option value="">Не проверять</option>
+                  {watchGroup&&!proxies?.groups.some(g=>g.name===watchGroup)&&<option value={watchGroup}>{watchGroup} · нет данных</option>}
+                  {proxies?.groups.map(g=><option key={g.name} value={g.name}>{g.name}</option>)}
+                </select></label>
+              <p className={textMuted}>Примерно раз в минуту, включая трей. Для VPN выберите группу Clash. Проверка активного узла обращается к www.gstatic.com. После трёх ошибок придёт предупреждение, после восстановления — уведомление. Автопереключения нет.</p>
+              <button className="rounded-lg bg-blue-600 px-3 py-2 text-white" onClick={()=>invoke("desktop_alert",{title:"RouterPulse",body:"Проверка уведомлений"}).then(()=>setNotice("Запрос передан системе. Проверьте центр уведомлений.")).catch(e=>setNotice(String(e)))}>Проверить уведомления</button>
+              </>}
+              {notice&&<p>{notice}</p>}
+              {!!messages.length&&<details><summary>Журнал уведомлений · {messages.length}</summary><div className="max-h-32 overflow-y-auto">{messages.map((x,i)=><p key={i} className="mt-1 break-all">{new Date(Number(x.split("|")[0])*1000).toLocaleTimeString()} · {x.slice(x.indexOf("|")+1)}</p>)}</div></details>}
+            </section>
             {testRes && (
               <div
                 className={`space-y-1.5 rounded-xl border p-3 text-xs ${subCard}`}
@@ -1232,7 +1259,7 @@ export default function App() {
               className={`flex items-center justify-between rounded-xl border px-3.5 py-2.5 ${subCard}`}
             >
               <div className="text-xs">
-                <span className={textMain}>Версия: v2.0.0 RC1</span>
+                <span className={textMain}>Версия: v2.0.0</span>
                 {updateInfo?.has_update && (
                   <span className="ml-2 rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-medium text-emerald-500">
                     Доступна v{updateInfo.latest_version}
@@ -1366,7 +1393,7 @@ export default function App() {
         {recording&&<button className="mb-1 rounded-xl bg-teal-500/10 px-2 py-2 text-xs font-medium text-teal-600" onClick={()=>{setPanel("Диагностика");setTab("gaming")}}>● Сеанс · {session.rows.length}</button>}
         <button className={"lockbox "+(writable?"editing":"")} onClick={()=>changeLock(!writable)} aria-pressed={writable}>
           {writable?<LockKeyholeOpen size={16}/>:<LockKeyhole size={16}/>}
-          <span>{writable?"Управление · "+Math.ceil((unlockedUntil-clock)/60000)+" мин":"Наблюдение"}<small>{writable?"Заблокировать":"Разрешить изменения"}</small></span>
+          <span>{writable?(unlockedUntil===Infinity?"Управление":"Управление · "+Math.ceil((unlockedUntil-clock)/60000)+" мин"):"Наблюдение"}<small>{writable?"Заблокировать":"Разрешить изменения"}</small></span>
         </button>
         <div
           className={`space-y-1 border-t pt-3 ${

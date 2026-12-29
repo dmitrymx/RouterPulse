@@ -30,10 +30,12 @@ impl Default for RouterConfig {
 }
 
 
+#[cfg(windows)]
 fn profile() -> Result<PathBuf, String> {
     Ok(dirs::config_dir().ok_or("Нет папки настроек")?.join("RouterPulse2").join("profile.dat"))
 }
 
+#[cfg(windows)]
 fn protect(data: &[u8], encrypt: bool) -> Result<Vec<u8>, String> {
     use windows_sys::Win32::{Foundation::LocalFree, Security::Cryptography::*};
     use std::ptr::{null, null_mut};
@@ -53,6 +55,7 @@ fn protect(data: &[u8], encrypt: bool) -> Result<Vec<u8>, String> {
     }
 }
 
+#[cfg(windows)]
 pub fn load_config() -> Option<RouterConfig> {
     let path = profile().ok()?;
     if path.exists() {
@@ -66,6 +69,7 @@ pub fn load_config() -> Option<RouterConfig> {
     serde_json::from_slice(&fs::read(old).ok()?).ok()
 }
 
+#[cfg(windows)]
 pub fn save_config(cfg: &RouterConfig) -> Result<(), String> {
     let path = profile()?;
     let data = protect(&serde_json::to_vec(cfg).map_err(|e| e.to_string())?, true)?;
@@ -74,10 +78,29 @@ pub fn save_config(cfg: &RouterConfig) -> Result<(), String> {
     fs::write(&temp, data).and_then(|_| fs::rename(temp, path)).map_err(|e| e.to_string())
 }
 
+#[cfg(windows)]
 #[test]
 fn profile_roundtrip() {
     let plain = b"demo-only-profile";
     let encrypted = protect(plain, true).unwrap();
     assert_ne!(encrypted, plain);
     assert_eq!(protect(&encrypted, false).unwrap(), plain);
+}
+
+#[cfg(target_os="macos")]
+pub fn load_config()->Option<RouterConfig>{
+    use security_framework::passwords::get_generic_password;
+    match get_generic_password("com.routerpulse.v2","router") {
+        Ok(bytes)=>serde_json::from_slice(&bytes).ok(),
+        Err(e) if e.code()==-25300=>{
+            let old=dirs::config_dir()?.join("RouterPulse").join("config.json");
+            serde_json::from_slice(&fs::read(old).ok()?).ok()
+        }
+        Err(_)=>None
+    }
+}
+#[cfg(target_os="macos")]
+pub fn save_config(cfg:&RouterConfig)->Result<(),String>{
+    let bytes=serde_json::to_vec(cfg).map_err(|e|e.to_string())?;
+    security_framework::passwords::set_generic_password("com.routerpulse.v2","router",&bytes).map_err(|e|e.to_string())
 }

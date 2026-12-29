@@ -7,14 +7,14 @@
 **Состояние OpenWrt, игровые соединения и VPN в одном окне**
 
 [![Стабильная версия](https://img.shields.io/github/v/release/dmitrymx/RouterPulse?label=stable&style=flat-square&color=087f72)](https://github.com/dmitrymx/RouterPulse/releases/latest)
-[![Windows RC](https://img.shields.io/badge/Windows_x64-2.0_RC1-2563eb?style=flat-square)](https://github.com/dmitrymx/RouterPulse/releases/tag/windows-2.0.0-rc.1)
+[![Windows и macOS](https://img.shields.io/badge/Windows_%2B_macOS-2.0-2563eb?style=flat-square)](https://github.com/dmitrymx/RouterPulse/releases/tag/v2.0.0)
 ![Tauri](https://img.shields.io/badge/Tauri_2-Rust_%2B_React-25395b?style=flat-square)
 
-[**Скачать 2.0 RC1 для Windows**](https://github.com/dmitrymx/RouterPulse/releases/download/windows-2.0.0-rc.1/RouterPulse-2.0.0-RC1-x64.exe) · [Стабильная версия](https://github.com/dmitrymx/RouterPulse/releases/latest) · [Сообщить об ошибке](https://github.com/dmitrymx/RouterPulse/issues/new)
+[**Скачать 2.0 для Windows и macOS**](https://github.com/dmitrymx/RouterPulse/releases/tag/v2.0.0) · [Стабильная версия](https://github.com/dmitrymx/RouterPulse/releases/latest) · [Сообщить об ошибке](https://github.com/dmitrymx/RouterPulse/issues/new)
 
 ![Панель OpenWrt со скоростью WAN, состоянием сервисов и сетевых портов](docs/screens/overview.png)
 
-*RouterPulse 2.0 RC1 · на всех скриншотах демонстрационная сеть*
+*RouterPulse 2.0 · на всех скриншотах демонстрационная сеть*
 
 </div>
 
@@ -30,24 +30,25 @@
 | ![Суточный объём WAN и функции роутера](docs/screens/history.png) | ![Выбор группы и избранные серверы](docs/screens/vpn.png) |
 | До 30 дней показателей и экспорт CSV | Задержка узлов и избранное |
 
-## Какую версию выбрать
+## Уведомления в фоне
 
-| Версия | Для кого |
-|---|---|
-| [2.0 RC1 · Windows x64](https://github.com/dmitrymx/RouterPulse/releases/tag/windows-2.0.0-rc.1) | Для тестирования новых функций. Отдельный профиль, локальные QR-коды, режим наблюдения. [Исходники Windows](https://github.com/dmitrymx/RouterPulse/tree/windows-2.0-rc) |
-| [Стабильная версия](https://github.com/dmitrymx/RouterPulse/releases/latest) | Для существующих установок. Подробности и файлы конкретной версии доступны на странице релиза. [Основная ветка](https://github.com/dmitrymx/RouterPulse/tree/main) |
+Откройте **Настройки → Уведомления и фоновый контроль**. Нажмите «Проверить уведомления» и разрешите уведомления в операционной системе. Для Windows рекомендуется установщик. Проверьте режим «Не беспокоить», если баннер не появился.
+
+- **Температура** проверяется примерно раз в минуту при наличии датчика thermal_zone0. Выберите порог от 60 до 90 °C. По умолчанию это 75 °C. Уведомление о снижении приходит после выхода из зоны в 3 °C.
+- **VPN** включается выбором группы Clash. Приложение проверяет текущий узел через API задержки и www.gstatic.com. Три ошибки подряд вызывают одно предупреждение, успешная проверка сообщает о восстановлении. Недоступность контрольного сайта тоже может вызвать предупреждение. Узел автоматически не меняется.
+- **SSH и API** имеют отдельные предупреждения. Запись игровых сеансов включается отдельно. При выходе из приложения или сне компьютера мониторинг прекращается.
 
 > [!IMPORTANT]
 > В версии 1.7.0 показ гостевого QR-кода передаёт данные Wi-Fi стороннему сервису. Не используйте эту функцию в старой версии. В 2.0 изображение создаётся локально и скрывается через минуту. Старый файл настроек может содержать пароль открытым текстом. Не публикуйте его.
 
 ## Первый запуск 2.0
 
-1. Подключите ПК к доверенной сети OpenWrt. Скачайте EXE и проверьте контрольную сумму на странице релиза. Нужен Microsoft Edge WebView2.
-2. Убедитесь, что SSH доступен. Для нового роутера используйте PowerShell, например `ssh root@192.168.1.1`. Сверьте отпечаток ключа с доверенным источником до подтверждения. Приложение проверяет файл `%USERPROFILE%\.ssh\known_hosts`.
+1. Подключите ПК к доверенной сети OpenWrt. Выберите файл для своей платформы в релизе. На Windows нужен Microsoft Edge WebView2. На macOS выберите DMG для своего процессора.
+2. Убедитесь, что SSH доступен. Для нового роутера используйте PowerShell или Терминал, например `ssh root@192.168.1.1`. Сверьте отпечаток ключа с доверенным источником до подтверждения. Приложение проверяет файл `%USERPROFILE%\.ssh\known_hosts`.
 3. Укажите адрес, порт SSH, имя пользователя и пароль. Для функций прокси укажите порт совместимого Clash API и его секрет. Доступ извне не требуется.
-4. Откройте **Историю**, чтобы проверить, какие функции обнаружены. Для изменений нажмите **Наблюдение → Разрешить изменения**. Через 10 минут блокировка вернётся.
+4. Откройте **Историю**, чтобы проверить, какие функции обнаружены. Для изменений нажмите **Наблюдение → Разрешить изменения**. По умолчанию блокировка вернётся через 10 минут. Можно выбрать 30 минут, до выхода или постоянный доступ. Последний режим требует явного подтверждения.
 
-При первом запуске приложение может прочитать существующий профиль Lab или 1.7. После сохранения используется отдельный файл `%APPDATA%\RouterPulse2\profile.dat` с защитой Windows DPAPI. Исходные профили остаются без изменений. Крестик сворачивает окно в трей. Для завершения выберите **Выход**.
+При первом запуске приложение может прочитать существующий профиль Lab или 1.7. В Windows после сохранения используется отдельный файл `%APPDATA%\RouterPulse2\profile.dat` с защитой Windows DPAPI. На macOS используется Связка ключей. Исходные профили остаются без изменений. Крестик сворачивает окно в трей. Для завершения выберите **Выход**.
 
 ## Проверка во время матча
 
@@ -57,7 +58,7 @@
 
 ## Совместимость и ограничения
 
-| Компонент | Возможности 2.0 RC1 |
+| Компонент | Возможности 2.0 |
 |---|---|
 | OpenWrt с SSH | WAN, память, средняя нагрузка, устройства. Температура, физические порты, Wi-Fi и SQM зависят от оборудования и пакетов |
 | Forkop | Основная проверенная конфигурация для мониторинга. Действия, меняющие сеть, требуют отдельного тестирования |
@@ -75,12 +76,12 @@
 В [Issues](https://github.com/dmitrymx/RouterPulse/issues/new) укажите модель роутера, версию OpenWrt, название прокси, версию RouterPulse, шаги и ожидаемый результат. Скройте IP, MAC, домены и данные доступа.
 
 
-## Сборка Windows 2.0 RC1
+## Сборка 2.0
 
-Нужны Node.js 24+, Rust MSVC, Microsoft C++ Build Tools, Windows SDK и WebView2.
+Нужны Node.js 24+ и Rust. Для Windows установите Microsoft C++ Build Tools, Windows SDK и WebView2. Для macOS нужны Xcode Command Line Tools.
 
 ```powershell
-git clone --branch windows-2.0-rc https://github.com/dmitrymx/RouterPulse.git
+git clone --branch v2.0.0 https://github.com/dmitrymx/RouterPulse.git
 cd RouterPulse
 npm ci
 npx tsc --noEmit
@@ -90,7 +91,7 @@ cargo test --locked --release --lib --manifest-path src-tauri/Cargo.toml
 cargo build --locked --release --manifest-path src-tauri/Cargo.toml
 ```
 
-Исполняемый файл находится в `src-tauri/target/release/router-pulse.exe`. Интеграционный тест `live_read_only` пропущен по умолчанию. При явном запуске он использует настроенный профиль для проверки связи с роутером.
+Для сборки DMG на macOS выполните `npm run tauri build -- --bundles dmg`. В Windows исполняемый файл находится в `src-tauri/target/release/router-pulse.exe`. Интеграционный тест `live_read_only` пропущен по умолчанию. При явном запуске он использует настроенный профиль для проверки связи с роутером.
 
 ---
 Максимов Д.А. · [GitHub](https://github.com/dmitrymx) · [Сайт](https://mxmvdev.ru)

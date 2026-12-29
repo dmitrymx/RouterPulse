@@ -1,3 +1,4 @@
+mod alerts;
 mod clash;
 mod config;
 mod ssh;
@@ -151,15 +152,15 @@ pub struct ConnectionTestResult {
     pub error: Option<String>,
 }
 
-static WRITES: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+static WRITES: std::sync::Mutex<Option<(std::time::Instant,u64)>> = std::sync::Mutex::new(None);
 
 #[tauri::command]
-fn allow_changes(enabled:bool)->Result<(),String>{
-    *WRITES.lock().map_err(|_|"Ошибка блокировки")?=enabled.then(std::time::Instant::now);
+fn allow_changes(enabled:bool,minutes:u32)->Result<(),String>{
+    *WRITES.lock().map_err(|_|"Ошибка блокировки")?=enabled.then(||(std::time::Instant::now(),match minutes {0=>u64::MAX,30=>1800,_=>600}));
     Ok(())
 }
 fn require_write()->Result<(),String>{
-    if WRITES.lock().map_err(|_|"Ошибка блокировки")?.is_some_and(|t|t.elapsed().as_secs()<600){return Ok(())}
+    if WRITES.lock().map_err(|_|"Ошибка блокировки")?.is_some_and(|(t,secs)|t.elapsed().as_secs()<secs){return Ok(())}
     Err("Режим наблюдения. Для изменений нажмите замок в боковом меню.".into())
 }
 #[test]
@@ -175,53 +176,127 @@ fn save_router_config(cfg: RouterConfig) -> Result<(), String> {
     config::save_config(&cfg)
 }
 
+#[cfg(target_os = "macos")]
+fn macos_launch_agent_path() -> Result<std::path::PathBuf, String> {
+    let home = dirs::home_dir().ok_or("Не удалось определить домашнюю директорию")?;
+    Ok(home
+        .join("Library")
+        .join("LaunchAgents")
+        .join("com.routerpulse.v2.plist"))
+}
+
+#[cfg(target_os = "macos")]
+fn xml_escape(input: &str) -> String {
+    input
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
 #[tauri::command]
 fn get_autostart() -> bool {
-    let out = Command::new("reg")
-        .args([
-            "query",
-            r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
-            "/v",
-            "RouterPulse2",
-        ])
-        .output();
-    matches!(out, Ok(o) if o.status.success())
+    #[cfg(target_os = "windows")]
+    {
+        let out = Command::new("reg")
+            .args([
+                "query",
+                r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
+                "/v",
+                "RouterPulse2",
+            ])
+            .output();
+        matches!(out, Ok(o) if o.status.success())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos_launch_agent_path()
+            .map(|p| p.exists())
+            .unwrap_or(false)
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        false
+    }
 }
 
 #[tauri::command]
 fn set_autostart(enable: bool) -> Result<(), String> {
-    if enable {
-        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-        let exe_str = format!("\"{}\"", exe.display());
-        let status = Command::new("reg")
-            .args([
-                "add",
-                r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
-                "/v",
-                "RouterPulse2",
-                "/t",
-                "REG_SZ",
-                "/d",
-                &exe_str,
-                "/f",
-            ])
-            .status()
-            .map_err(|e| e.to_string())?;
-        if !status.success() {
-            return Err("Не удалось добавить в автозапуск".into());
+    #[cfg(target_os = "windows")]
+    {
+        if enable {
+            let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+            let exe_str = format!("\"{}\"", exe.display());
+            let status = Command::new("reg")
+                .args([
+                    "add",
+                    r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
+                    "/v",
+                    "RouterPulse2",
+                    "/t",
+                    "REG_SZ",
+                    "/d",
+                    &exe_str,
+                    "/f",
+                ])
+                .status()
+                .map_err(|e| e.to_string())?;
+            if !status.success() {
+                return Err("Не удалось добавить в автозапуск".into());
+            }
+        } else {
+            let _ = Command::new("reg")
+                .args([
+                    "delete",
+                    r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
+                    "/v",
+                    "RouterPulse2",
+                    "/f",
+                ])
+                .status();
         }
-    } else {
-        let _ = Command::new("reg")
-            .args([
-                "delete",
-                r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
-                "/v",
-                "RouterPulse2",
-                "/f",
-            ])
-            .status();
+        Ok(())
     }
-    Ok(())
+    #[cfg(target_os = "macos")]
+    {
+        let plist_path = macos_launch_agent_path()?;
+        if enable {
+            if let Some(parent) = plist_path.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+            let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+            let exe_escaped = xml_escape(&exe.display().to_string());
+            let plist = format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.routerpulse.v2</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>{exe_escaped}</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <false/>
+</dict>
+</plist>
+"#
+            );
+            std::fs::write(&plist_path, plist).map_err(|e| e.to_string())?;
+        } else if plist_path.exists() {
+            std::fs::remove_file(&plist_path).map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        let _ = enable;
+        Err("Автозапуск поддерживается только на Windows и macOS".into())
+    }
 }
 
 #[tauri::command]
@@ -964,6 +1039,9 @@ fn open_url(url: String) -> Result<(), String> {
     if !url.starts_with("http://") && !url.starts_with("https://") {
         return Err("Недопустимый URL".into());
     }
+    #[cfg(target_os="macos")]
+    Command::new("open").arg(&url).spawn().map_err(|e|e.to_string())?;
+    #[cfg(windows)]
     Command::new("explorer.exe")
         .arg(&url)
         .spawn()
@@ -1508,7 +1586,7 @@ async fn reboot_router(cfg: RouterConfig) -> Result<String, String> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
+    tauri::Builder::default().plugin(tauri_plugin_notification::init())
         .setup(|app| {
             let show_i = MenuItem::with_id(app, "show", "Открыть RouterPulse 2", true, None::<&str>)?;
             let quit_i = MenuItem::with_id(app, "quit", "Выход", true, None::<&str>)?;
@@ -1592,6 +1670,7 @@ pub fn run() {
             fetch_gaming_snapshot,
             local_flows,
             check_app_update,
+            alerts::monitor_alerts, alerts::desktop_alert, alerts::alert_log,
             allow_changes,
             run_speedtest,
             measure_jitter,
@@ -1602,8 +1681,20 @@ pub fn run() {
             restart_forkop,
             reboot_router
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running RouterPulse");
+        .build(tauri::generate_context!())
+        .expect("error while building RouterPulse")
+        .run(|app_handle, event| {
+            #[cfg(target_os = "macos")]
+            if let tauri::RunEvent::Reopen { .. } = event {
+                if let Some(w) = app_handle.get_webview_window("main") {
+                    let _ = w.show();
+                    let _ = w.unminimize();
+                    let _ = w.set_focus();
+                }
+            }
+            #[cfg(not(target_os = "macos"))]
+            let _ = (app_handle, event);
+        });
 }
 
 #[derive(Serialize)]
